@@ -106,8 +106,7 @@ fn create(
 ) -> Result<()> {
     let mut prof = Profile::find(profile)?;
     if let Some(c) = capacity {
-        prof.geometry.capacity = c;
-        prof.geometry.sectors = None;
+        prof.set_capacity(c)?;
     }
     for o in overrides {
         prof.apply_override(o)?;
