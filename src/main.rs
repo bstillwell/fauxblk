@@ -42,6 +42,9 @@ enum Cmd {
         /// ublk device id to request; the kernel picks one by default
         #[arg(long, default_value_t = -1, allow_hyphen_values = true)]
         id: i32,
+        /// Skip media timing emulation and run as fast as possible
+        #[arg(long)]
+        no_timing: bool,
     },
     /// List or show drive profiles
     #[command(subcommand)]
@@ -68,7 +71,11 @@ fn main() -> Result<()> {
             name,
         } => create(&backing, &profile, capacity, &overrides, name),
         Cmd::Info { backing } => info(&backing),
-        Cmd::Run { backing, id } => run(&backing, id),
+        Cmd::Run {
+            backing,
+            id,
+            no_timing,
+        } => run(&backing, id, !no_timing),
         Cmd::Profiles(ProfilesCmd::List) => {
             let mut all = profile::builtin();
             all.sort_by(|a, b| (a.class as u8, &a.name).cmp(&(b.class as u8, &b.name)));
@@ -150,16 +157,16 @@ fn info(backing: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn run(backing: &Path, id: i32) -> Result<()> {
+fn run(backing: &Path, id: i32, timing: bool) -> Result<()> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicI32, Ordering};
     use std::time::Duration;
 
-    use fauxblk::drive::Drive;
+    use fauxblk::drive::{Drive, DriveOptions};
     use fauxblk::linux::ublk;
     use signal_hook::consts::{SIGINT, SIGTERM};
 
-    let drive = Arc::new(Drive::open(backing)?);
+    let drive = Arc::new(Drive::open_with(backing, &DriveOptions { timing })?);
     let dev_id = Arc::new(AtomicI32::new(-1));
 
     let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM])?;
@@ -199,6 +206,6 @@ fn run(backing: &Path, id: i32) -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run(_backing: &Path, _id: i32) -> Result<()> {
+fn run(_backing: &Path, _id: i32, _timing: bool) -> Result<()> {
     bail!("running drives needs Linux with ublk")
 }
