@@ -366,6 +366,7 @@ mod tests {
             spare_sectors: 2,
             error_recovery_ms: 7000,
             marginal_read_ms: 100,
+            endurance_tbw: 0.0,
         }
     }
 
