@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -69,6 +70,44 @@ enum Cmd {
     /// Clear injected faults (all of them, or one kind: defects, latency,
     /// hang, die, read-only, wear, aging)
     Clear { drive: String, kind: Option<String> },
+    /// List running drives
+    #[command(visible_alias = "ls")]
+    List {
+        /// Also list stopped drives in --dir
+        #[arg(short, long)]
+        all: bool,
+        /// Where to look for stopped drives
+        #[arg(long, default_value = control::DEFAULT_DRIVE_DIR)]
+        dir: PathBuf,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Shut a running drive down
+    Stop {
+        drive: String,
+        /// Seconds to wait for it to finish
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+        /// Return as soon as the drive has been told to stop
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Delete a drive's image and state
+    #[command(visible_alias = "rm")]
+    Remove {
+        /// Drive name or image path
+        drive: String,
+        /// Stop the drive first if it's running
+        #[arg(short, long)]
+        force: bool,
+        /// Don't ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
+        /// Where to look for drives given by name
+        #[arg(long, default_value = control::DEFAULT_DRIVE_DIR)]
+        dir: PathBuf,
+    },
     /// List or show drive profiles
     #[command(subcommand)]
     Profiles(ProfilesCmd),
@@ -231,6 +270,22 @@ fn main() -> Result<()> {
             control::request(&control::resolve(&drive)?, &Request::Clear { kind })?;
             Ok(())
         }
+        Cmd::List { all, dir, json } => list(all.then_some(dir.as_path()), json),
+        Cmd::Stop {
+            drive,
+            timeout,
+            no_wait,
+        } => {
+            let sock = control::resolve(&drive)?;
+            let st = control::request(&sock, &Request::Status)?;
+            stop(&sock, &st, (!no_wait).then(|| Duration::from_secs(timeout)))
+        }
+        Cmd::Remove {
+            drive,
+            force,
+            yes,
+            dir,
+        } => remove(&drive, force, yes, &dir),
         Cmd::Profiles(ProfilesCmd::List) => {
             let mut all = profile::builtin();
             all.sort_by(|a, b| (a.class as u8, &a.name).cmp(&(b.class as u8, &b.name)));
@@ -310,6 +365,158 @@ fn info(backing: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+struct ListRow {
+    name: String,
+    state: &'static str,
+    class: String,
+    model: String,
+    size_bytes: Option<u64>,
+    block_dev: Option<String>,
+    mgmt_dev: Option<String>,
+    image: Option<PathBuf>,
+    pid: Option<u32>,
+    unit: Option<String>,
+}
+
+fn list(stopped_in: Option<&Path>, json: bool) -> Result<()> {
+    let str_of = |v: &serde_json::Value| v.as_str().map(str::to_string);
+    let mut rows: Vec<ListRow> = control::running(&control::run_dir())
+        .iter()
+        .map(|s| ListRow {
+            name: str_of(&s["name"]).unwrap_or_default(),
+            state: "running",
+            class: str_of(&s["class"]).unwrap_or_default(),
+            model: str_of(&s["model"]).unwrap_or_default(),
+            size_bytes: s["size_bytes"].as_u64(),
+            block_dev: str_of(&s["block_dev"]),
+            mgmt_dev: str_of(&s["mgmt_dev"]),
+            image: str_of(&s["backing"]).map(PathBuf::from),
+            pid: s["pid"].as_u64().map(|p| p as u32),
+            unit: str_of(&s["unit"]),
+        })
+        .collect();
+    if let Some(dir) = stopped_in {
+        let live: Vec<PathBuf> = rows.iter().filter_map(|r| r.image.clone()).collect();
+        for (image, st) in control::drives_in(dir)? {
+            let image = image.canonicalize().unwrap_or(image);
+            if live.contains(&image) {
+                continue;
+            }
+            rows.push(ListRow {
+                name: st.name.clone(),
+                state: "stopped",
+                class: st.profile.class.to_string(),
+                model: st.profile.identity.model.clone(),
+                size_bytes: Some(st.size_bytes()),
+                block_dev: None,
+                mgmt_dev: None,
+                image: Some(image),
+                pid: None,
+                unit: None,
+            });
+        }
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let dash = |o: &Option<String>| o.clone().unwrap_or_else(|| "-".into());
+    let mut table = vec![
+        [
+            "NAME", "STATE", "CLASS", "MODEL", "SIZE", "BLOCK", "MGMT", "IMAGE",
+        ]
+        .map(String::from),
+    ];
+    for r in &rows {
+        table.push([
+            r.name.clone(),
+            r.state.to_string(),
+            r.class.clone(),
+            r.model.clone(),
+            dash(&r.size_bytes.map(|b| Capacity(b).to_string())),
+            dash(&r.block_dev),
+            dash(&r.mgmt_dev),
+            dash(&r.image.as_ref().map(|p| p.display().to_string())),
+        ]);
+    }
+    let mut widths = [0usize; 8];
+    for row in &table {
+        for (w, c) in widths.iter_mut().zip(row) {
+            *w = (*w).max(c.len());
+        }
+    }
+    for row in &table {
+        let line: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect();
+        println!("{}", line.join("  ").trim_end());
+    }
+    Ok(())
+}
+
+fn remove(drive: &str, force: bool, yes: bool, dir: &Path) -> Result<()> {
+    use std::io::IsTerminal;
+
+    let loc = control::locate(drive, &control::run_dir(), dir)?;
+    let name = &loc.state.name;
+    if loc.running.is_some() && !force {
+        bail!("{name} is running; stop it first or pass --force");
+    }
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            bail!("not deleting {name} without --yes");
+        }
+        let size = loc.state.size_bytes();
+        let allocated = Backing::open(&loc.image, size)
+            .and_then(|b| b.allocated_bytes())
+            .map(|a| format!(", {} allocated", Capacity(a)))
+            .unwrap_or_default();
+        eprint!(
+            "Delete {name} ({}, {}{allocated}) at {}? [y/N] ",
+            loc.state.profile.identity.model,
+            Capacity(size),
+            loc.image.display()
+        );
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            bail!("not deleted");
+        }
+    }
+    if let Some(st) = &loc.running {
+        stop(&loc.socket, st, Some(Duration::from_secs(60)))?;
+    }
+    control::delete(&loc.image)?;
+    println!("removed {name}");
+    Ok(())
+}
+
+/// Ask a running drive to stop and optionally wait for it.
+fn stop(sock: &Path, status: &serde_json::Value, wait: Option<Duration>) -> Result<()> {
+    let name = status["name"].as_str().unwrap_or("drive");
+    control::request(sock, &Request::Stop)?;
+    match wait {
+        Some(t) => {
+            control::wait_gone(sock, t)?;
+            println!("stopped {name}");
+        }
+        None => println!("stopping {name}"),
+    }
+    if let Some(unit) = status["unit"].as_str() {
+        eprintln!(
+            "note: {name} ran as {unit}; if that's enabled it will start again \
+             at boot (`systemctl disable {unit}`)"
+        );
+    }
+    Ok(())
+}
+
 fn print_status(s: &serde_json::Value) {
     let e = &s["errors"];
     println!(
@@ -377,28 +584,34 @@ fn print_status(s: &serde_json::Value) {
 fn run(backing: &Path, id: i32, opts: DriveOptions) -> Result<()> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicI32, Ordering};
-    use std::time::Duration;
 
-    use fauxblk::drive::Drive;
+    use fauxblk::drive::{Attached, Drive};
     use fauxblk::linux::ublk;
     use signal_hook::consts::{SIGINT, SIGTERM};
 
     let drive = Arc::new(Drive::open_with(backing, &opts)?);
     let dev_id = Arc::new(AtomicI32::new(-1));
 
+    // Signals and `fauxblk stop` both end up here. Stopping the ublk device
+    // makes ublk::run return, and the drive is closed on the way out.
+    let stop_dev = dev_id.clone();
+    let shutdown: control::StopFn = Arc::new(move || {
+        let id = stop_dev.load(Ordering::SeqCst);
+        if id >= 0 {
+            if let Err(e) = ublk::stop(id) {
+                log::error!("stopping ublk device {id}: {e:#}");
+            }
+        } else {
+            std::process::exit(1);
+        }
+    });
+
     let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM])?;
-    let sig_dev = dev_id.clone();
+    let on_signal = shutdown.clone();
     std::thread::spawn(move || {
         for sig in signals.forever() {
-            let id = sig_dev.load(Ordering::SeqCst);
             log::info!("got signal {sig}, stopping");
-            if id >= 0 {
-                if let Err(e) = ublk::stop(id) {
-                    log::error!("stopping ublk device {id}: {e:#}");
-                }
-            } else {
-                std::process::exit(1);
-            }
+            on_signal();
         }
     });
 
@@ -413,16 +626,26 @@ fn run(backing: &Path, id: i32, opts: DriveOptions) -> Result<()> {
     });
 
     let name = drive.state().name.clone();
-    let _sock = control::serve(drive.clone(), &control::socket_for(&name))?;
+    let _sock = control::serve(drive.clone(), &control::socket_for(&name), shutdown)?;
     let started_id = dev_id.clone();
     let mgmt_drive = drive.clone();
     ublk::run(drive.clone(), &ublk::UblkOptions { id }, move |id| {
         started_id.store(id, Ordering::SeqCst);
         log::info!("{name} is up as /dev/ublkb{id}");
-        match fauxblk::linux::spawn_mgmt_device(mgmt_drive, id) {
-            Ok(path) => log::info!("{name} management device is {path}"),
-            Err(e) => log::warn!("no management device for {name}: {e:#}"),
-        }
+        let mgmt_dev = match fauxblk::linux::spawn_mgmt_device(mgmt_drive.clone(), id) {
+            Ok(path) => {
+                log::info!("{name} management device is {path}");
+                Some(path)
+            }
+            Err(e) => {
+                log::warn!("no management device for {name}: {e:#}");
+                None
+            }
+        };
+        mgmt_drive.set_attached(Attached {
+            ublk_id: id,
+            mgmt_dev,
+        });
     })?;
     drive.close()?;
     Ok(())

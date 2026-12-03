@@ -55,6 +55,7 @@ pub struct IoDone {
 
 pub struct Drive {
     backing: Backing,
+    path: PathBuf,
     sidecar: PathBuf,
     state: Mutex<DriveState>,
     /// When power-on time was last folded into the counters.
@@ -65,6 +66,14 @@ pub struct Drive {
     hang_until: Mutex<Option<Instant>>,
     selftest: Mutex<Option<Running>>,
     selftest_speedup: f64,
+    attached: Mutex<Option<Attached>>,
+}
+
+/// The devices a running drive is exposed through.
+#[derive(Debug, Clone)]
+pub struct Attached {
+    pub ublk_id: i32,
+    pub mgmt_dev: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -115,6 +124,7 @@ impl Drive {
         });
         Ok(Drive {
             backing,
+            path: backing_path.to_path_buf(),
             sidecar,
             state: Mutex::new(state),
             last_tick: Mutex::new(Instant::now()),
@@ -123,7 +133,21 @@ impl Drive {
             hang_until: Mutex::new(None),
             selftest: Mutex::new(None),
             selftest_speedup: opts.selftest_speedup.max(1e-3),
+            attached: Mutex::new(None),
         })
+    }
+
+    /// The backing file this drive was opened from.
+    pub fn backing_path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn set_attached(&self, a: Attached) {
+        *self.attached.lock().unwrap() = Some(a);
+    }
+
+    pub fn attached(&self) -> Option<Attached> {
+        self.attached.lock().unwrap().clone()
     }
 
     pub fn state(&self) -> std::sync::MutexGuard<'_, DriveState> {
