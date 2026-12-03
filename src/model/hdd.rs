@@ -46,6 +46,7 @@ pub struct HddModel {
     prefetch: Option<Prefetch>,
     /// Dirty data in the write cache: when each chunk reaches the platter.
     dirty: VecDeque<(Instant, u64)>,
+    dirty_bytes: u64,
     inflight: Inflight,
 }
 
@@ -98,6 +99,7 @@ impl HddModel {
             head_x: 0.0,
             prefetch: None,
             dirty: VecDeque::new(),
+            dirty_bytes: 0,
             inflight: Inflight::default(),
         }
     }
@@ -185,6 +187,17 @@ impl HddModel {
         done
     }
 
+    /// Keep the actuator busy for `extra` beyond whatever it's doing.
+    pub fn occupy(&mut self, now: Instant, extra: Duration) {
+        self.media_free = self.media_free.max(now) + extra;
+        self.prefetch = None;
+    }
+
+    /// When the actuator runs out of queued work.
+    pub fn media_free(&self) -> Instant {
+        self.media_free
+    }
+
     fn read(&mut self, req: &IoReq, now: Instant, qd: usize) -> Instant {
         let off = req.offset;
         let len = req.len as u64;
@@ -243,8 +256,14 @@ impl HddModel {
 
         // Write-back: ack once the data is in the buffer, provided there is
         // room. If not, wait for enough to drain to the platter.
-        self.dirty.retain(|&(t, _)| t > now);
-        let used: u64 = self.dirty.iter().map(|&(_, b)| b).sum();
+        // Media work is serialised, so chunks reach the platter in order.
+        while let Some(&(t, b)) = self.dirty.front()
+            && t <= now
+        {
+            self.dirty.pop_front();
+            self.dirty_bytes -= b;
+        }
+        let used = self.dirty_bytes;
         let mut ack = in_cache;
         if used + len > self.cache_bytes {
             let mut need = used + len - self.cache_bytes;
@@ -257,6 +276,7 @@ impl HddModel {
             }
         }
         self.dirty.push_back((media_done, len));
+        self.dirty_bytes += len;
         ack
     }
 }
@@ -270,6 +290,7 @@ impl MediaModel for HddModel {
             IoOp::Flush => {
                 let d = now.max(self.media_free) + secs(CMD_OVERHEAD);
                 self.dirty.clear();
+                self.dirty_bytes = 0;
                 d
             }
             // Zone appends arrive here already turned into writes.
