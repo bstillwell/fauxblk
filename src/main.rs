@@ -403,9 +403,14 @@ fn run(backing: &Path, id: i32, timing: bool) -> Result<()> {
     let name = drive.state().name.clone();
     let _sock = control::serve(drive.clone(), &control::socket_for(&name))?;
     let started_id = dev_id.clone();
+    let mgmt_drive = drive.clone();
     ublk::run(drive.clone(), &ublk::UblkOptions { id }, move |id| {
         started_id.store(id, Ordering::SeqCst);
         log::info!("{name} is up as /dev/ublkb{id}");
+        match fauxblk::linux::spawn_mgmt_device(mgmt_drive, id) {
+            Ok(path) => log::info!("{name} management device is {path}"),
+            Err(e) => log::warn!("no management device for {name}: {e:#}"),
+        }
     })?;
     drive.save()?;
     Ok(())

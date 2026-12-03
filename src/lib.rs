@@ -4,6 +4,7 @@ pub mod drive;
 pub mod fault;
 pub mod model;
 pub mod profile;
+pub mod proto;
 pub mod size;
 pub mod state;
 pub mod zones;
