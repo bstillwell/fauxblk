@@ -12,7 +12,8 @@ use rand::Rng;
 use crate::backing::Backing;
 use crate::fault::{Defect, Fault, Geom, Verdict};
 use crate::model::{self, MediaModel};
-use crate::proto::ata::{self, Action};
+use crate::proto::nvme_admin;
+use crate::proto::{Action, ata};
 use crate::selftest::{self, Running, TestKind};
 use crate::state::{DriveState, sidecar_path};
 use crate::zones::ZoneTable;
@@ -94,6 +95,10 @@ impl Drive {
         let mut state = DriveState::load(&sidecar)?;
         let backing = Backing::open(backing_path, state.size_bytes())?;
         state.counters.power_cycles += 1;
+        if !state.counters.clean {
+            state.counters.unsafe_shutdowns += 1;
+        }
+        state.counters.clean = false;
         state.save(&sidecar)?;
         let mut model: Box<dyn MediaModel> = if opts.timing {
             model::for_profile(&state.profile, state.size_bytes())
@@ -155,6 +160,12 @@ impl Drive {
     /// Fill `out` with `struct blk_zone` records, see [`ZoneTable::report`].
     pub fn report_zones(&self, offset: u64, out: &mut [u8]) -> usize {
         self.zones().map_or(0, |z| z.report(offset, out))
+    }
+
+    /// Final save on the way down; marks the shutdown as clean.
+    pub fn close(&self) -> Result<()> {
+        self.state().counters.clean = true;
+        self.save()
     }
 
     /// Fold elapsed power-on time into the counters and write the sidecar.
@@ -333,6 +344,50 @@ impl Drive {
         }
     }
 
+    /// Snapshot of what the NVMe health and self-test logs report.
+    pub fn nvme_health(&self) -> nvme_admin::Health {
+        let running = self.poll_selftest();
+        let poh = self.power_on_secs();
+        let temp = self.temperature_c().unwrap_or(38.0);
+        let st = self.state();
+        let f = &st.faults;
+        let h = &st.profile.health;
+        let spare = match f.wear {
+            Some((_, Some(s))) => s,
+            _ => (100 - (100 * f.counters.reallocated / h.spare_sectors.max(1)).min(100)) as u8,
+        };
+        let used = match f.wear {
+            Some((u, _)) => u,
+            None if h.endurance_tbw > 0.0 => {
+                let tb = st.counters.sectors_written as f64 * 512.0 / 1e12;
+                (tb / h.endurance_tbw * 100.0).floor().min(255.0) as u8
+            }
+            None => 0,
+        };
+        let thermal = st.profile.nvme.as_ref().and_then(|n| n.thermal.as_ref());
+        nvme_admin::Health {
+            temperature_k: (temp.round() as i64 + 273).clamp(0, u16::MAX as i64) as u16,
+            temp_warning: thermal.is_some_and(|t| temp >= t.warning_c),
+            available_spare: spare,
+            percentage_used: used,
+            reliability_degraded: f.dead || f.counters.reallocated >= h.spare_sectors,
+            read_only: f.read_only,
+            sectors_read: st.counters.sectors_read,
+            sectors_written: st.counters.sectors_written,
+            read_commands: st.counters.read_commands,
+            write_commands: st.counters.write_commands,
+            power_cycles: st.counters.power_cycles,
+            power_on_hours: poh / 3600,
+            unsafe_shutdowns: st.counters.unsafe_shutdowns,
+            media_errors: f.counters.reported_uncorrect,
+            error_count: f.counters.logged,
+            errors: f.error_log.iter().cloned().collect(),
+            selftests: st.selftests.iter().cloned().collect(),
+            running,
+            volatile_cache: !st.profile.nvme.as_ref().is_some_and(|n| n.plp),
+        }
+    }
+
     /// Carry out what a management command asked for.
     pub fn apply(&self, action: Action) {
         match action {
@@ -477,7 +532,9 @@ impl Drive {
                 self.backing
                     .read_at(&mut buf[..len], req.offset)
                     .map_err(errno)?;
-                self.state().counters.sectors_read += req.len as u64 / 512;
+                let mut st = self.state();
+                st.counters.sectors_read += req.len as u64 / 512;
+                st.counters.read_commands += 1;
             }
             IoOp::Write | IoOp::ZoneAppend => {
                 // Hold the zone lock across the write so the pointer and the
@@ -495,7 +552,9 @@ impl Drive {
                     self.backing.sync().map_err(errno)?;
                 }
                 drop(zones);
-                self.state().counters.sectors_written += req.len as u64 / 512;
+                let mut st = self.state();
+                st.counters.sectors_written += req.len as u64 / 512;
+                st.counters.write_commands += 1;
             }
             IoOp::Flush => self.backing.sync().map_err(errno)?,
             IoOp::Discard | IoOp::WriteZeroes => {

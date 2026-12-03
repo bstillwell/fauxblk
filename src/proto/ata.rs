@@ -54,14 +54,7 @@ impl AtaResult {
     }
 }
 
-/// What the drive should do as a result of a command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    None,
-    StartSelfTest(TestKind),
-    AbortSelfTest,
-    SetSmart(bool),
-}
+pub use super::Action;
 
 /// Drive health as SMART sees it.
 #[derive(Debug, Clone, Default)]

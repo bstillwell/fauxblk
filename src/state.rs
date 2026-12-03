@@ -44,12 +44,37 @@ fn yes() -> bool {
 }
 
 /// Lifetime counters. These feed SMART / the NVMe health log.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Counters {
     pub power_on_secs: u64,
     pub power_cycles: u64,
     pub sectors_read: u64,
     pub sectors_written: u64,
+    #[serde(default)]
+    pub read_commands: u64,
+    #[serde(default)]
+    pub write_commands: u64,
+    /// Times the drive was opened without having been shut down cleanly.
+    #[serde(default)]
+    pub unsafe_shutdowns: u64,
+    /// Cleared while the drive is running, set again on a clean shutdown.
+    #[serde(default = "yes")]
+    pub clean: bool,
+}
+
+impl Default for Counters {
+    fn default() -> Self {
+        Counters {
+            power_on_secs: 0,
+            power_cycles: 0,
+            sectors_read: 0,
+            sectors_written: 0,
+            read_commands: 0,
+            write_commands: 0,
+            unsafe_shutdowns: 0,
+            clean: true,
+        }
+    }
 }
 
 impl DriveState {

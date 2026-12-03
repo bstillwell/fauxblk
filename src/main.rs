@@ -424,7 +424,7 @@ fn run(backing: &Path, id: i32, opts: DriveOptions) -> Result<()> {
             Err(e) => log::warn!("no management device for {name}: {e:#}"),
         }
     })?;
-    drive.save()?;
+    drive.close()?;
     Ok(())
 }
 

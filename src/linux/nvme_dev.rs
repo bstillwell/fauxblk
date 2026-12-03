@@ -64,7 +64,9 @@ impl NvmeDevice {
         }
 
         let id = Ident::from_state(&self.drive.state());
-        let r = nvme_admin::execute(&id, &cmd);
+        let health = self.drive.nvme_health();
+        let (r, action) = nvme_admin::execute(&id, &health, &cmd);
+        self.drive.apply(action);
 
         let mut output = input[..size].to_vec();
         if size == 80 {

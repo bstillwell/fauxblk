@@ -2,12 +2,22 @@
 //! over a snapshot of the drive, so they can be tested anywhere.
 
 use crate::profile::DriveClass;
+use crate::selftest::TestKind;
 use crate::state::DriveState;
 
 pub mod ata;
 pub mod nvme_admin;
 pub mod sat;
 pub mod scsi;
+
+/// What the drive should do as a result of a management command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    None,
+    StartSelfTest(TestKind),
+    AbortSelfTest,
+    SetSmart(bool),
+}
 
 /// Everything the protocol code needs to know about a drive's identity.
 #[derive(Debug, Clone)]
