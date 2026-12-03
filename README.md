@@ -2,62 +2,199 @@
 
 Drive emulator using [ublk](https://docs.kernel.org/block/ublk.html).
 
-fauxblk presents emulated SATA hard drives, host-managed SMR drives and NVMe
-SSDs to Linux as real block devices. Each drive is backed by a sparse file and
-tries to behave like the physical model it's pretending to be: an HDD is
-quicker on its outer tracks than its inner ones, a consumer NVMe drive falls
-off a cliff once its SLC cache is full, and so on. Failures such as bad
-sectors and bit-rot can be injected while the drive is running.
+fauxblk presents emulated SATA hard drives, SMR drives and NVMe SSDs to
+Linux as real block devices, each backed by a sparse file. The point is to
+behave like the physical drive, not just store bytes:
 
-This is a work in progress.
+- **HDDs** are faster on the outer tracks than the inner ones, pay for
+  seeks and rotational latency, stream sequential reads through read-ahead
+  and buffer writes in a write-back cache. Random I/O gets a modest boost
+  from NCQ at queue depth.
+- **Device-managed SMR** drives absorb random writes in a media cache and
+  fall off a cliff once it's full.
+- **Host-managed SMR** drives show up as zoned block devices and enforce
+  write pointers, open/active zone limits and resets.
+- **NVMe** drives have per-command latency, IOPS and bandwidth limits.
+  Consumer models have an SLC cache cliff (much worse on QLC) and DRAM-less
+  mapping misses. Enterprise models stay flat and have power loss
+  protection. Everything heats up and throttles under sustained load.
 
-## Building
+Faults can be injected into a running drive: pending, marginal and bad
+sectors, silent or detected bit-rot, latency spikes, hangs, a dead drive,
+read-only mode, wear and gradual aging. They show up the way they would on
+real hardware. Reads fail after the drive's retry time, rewrites reallocate
+sectors until the spares run out, and SMART and the NVMe health log keep
+score.
+
+`smartctl` works against SATA drives and `nvme-cli` against NVMe drives.
+
+## Requirements
+
+- Linux 6.6 or newer (zoned ublk needs 6.6) with `ublk_drv` and `cuse`
+  loaded
+- root, for ublk and CUSE
+- Rust 1.88 or newer to build, plus clang/libclang for the ublk bindings
 
 ```
+sudo modprobe ublk_drv cuse
 cargo build --release
 ```
 
-Running drives needs Linux 6.6 or newer with the `ublk_drv` module loaded.
-Everything else (profiles, the timing models, protocol handling) builds and
-tests on any Unix.
+The portable parts (profiles, timing models, protocol handling) build and
+test on any Unix with `cargo test`.
 
-## Usage
+## Quick start
 
 ```
-# see what drive models are available
 fauxblk profiles list
 
-# create an 8TB drive backed by a sparse file
-fauxblk create --profile generic-hdd /var/lib/fauxblk/hdd0.img
+# an 18TB Exos and a 990 PRO, each in a sparse file
+fauxblk create -p seagate-exos-x18 /var/lib/fauxblk/hdd0.img
+fauxblk create -p samsung-990-pro  /var/lib/fauxblk/nvme0.img
 
-# override profile values at creation time
-fauxblk create --profile generic-nvme --capacity 1TB \
-    --set nvme.read_latency_us=90 /var/lib/fauxblk/nvme0.img
-
-fauxblk info /var/lib/fauxblk/hdd0.img
-
-# serve it as /dev/ublkbN until interrupted (needs root and ublk_drv)
-sudo modprobe ublk_drv
+# serve them (each in its own terminal, or under systemd)
 sudo fauxblk run /var/lib/fauxblk/hdd0.img
+sudo fauxblk run /var/lib/fauxblk/nvme0.img
 ```
 
-Drive state (serial number, the profile the drive was created with, wear
-counters) is kept next to the backing file in `<file>.fauxblk.json`.
+`run` logs which devices it created: the block device `/dev/ublkbN` and a
+management device. That's `/dev/fauxsgN` for SATA drives and
+`/dev/fauxnvmeN` for NVMe, with the same N.
 
-## Timing accuracy
+```
+sudo smartctl -a -d sat /dev/fauxsg0
+sudo nvme smart-log /dev/fauxnvme1
+sudo blkzone report /dev/ublkb2      # host-managed SMR
+```
 
-fauxblk slows I/O down to match the drive it's emulating, but it can't make
-anything faster than the storage under the backing file. Emulating a fast
-NVMe drive on a file that lives on a SATA SSD will top out at the SATA SSD's
-speed once the page cache fills. Put backing files on something quicker than
-the drive you're emulating, or use `--no-timing` when you just need the data
-path (e.g. to prefill a drive).
+Useful `create` options:
+
+- `--capacity 4TB` resizes a profile. Zoned profiles keep their share of
+  conventional zones.
+- `--set key=value` overrides any profile field, e.g.
+  `--set hdd.outer_mbps=250` or `--set nvme.slc_cache.dynamic_gib=50`.
+
+Useful `run` options:
+
+- `--no-timing` turns timing emulation off, e.g. while filling a drive.
+- `--selftest-speedup N` makes self-tests finish N times faster. A real
+  extended test on an 18TB drive takes about a day.
+
+## Injecting faults
+
+Talk to a running drive by name (or backing file path):
+
+```
+sudo fauxblk inject hdd0 pending --lba 123456789          # unreadable until rewritten
+sudo fauxblk inject hdd0 marginal --lba 5000 --count 8     # slow but readable
+sudo fauxblk inject hdd0 bad --lba 9000                    # can't be read or remapped
+sudo fauxblk inject hdd0 bitrot --lba 40000 --bits 4       # silent corruption
+sudo fauxblk inject hdd0 bitrot --lba 40000 --detected     # ECC catches it -> pending
+sudo fauxblk inject hdd0 latency --ms 200 --probability 0.01
+sudo fauxblk inject hdd0 hang --secs 60
+sudo fauxblk inject hdd0 die
+sudo fauxblk inject hdd0 aging --per-tb-read 2 --per-hour 0.5
+sudo fauxblk inject nvme0 read-only
+sudo fauxblk inject nvme0 wear --percent-used 97 --available-spare 4
+
+sudo fauxblk status hdd0
+sudo fauxblk clear hdd0 [kind]
+```
+
+LBAs are in the drive's logical blocks. Defects cover whole physical
+sectors, so on a 512e drive one defect spans 8 LBAs. Defects, error history,
+reallocations and wear live in the drive's sidecar file and survive
+restarts, so they behave like permanent damage. A hang only lasts until the
+drive restarts.
+
+The control socket is `/run/fauxblk/<name>.sock` (override the directory
+with `FAUXBLK_RUN_DIR`). It speaks one JSON object per line if you'd rather
+script it directly:
+
+```
+echo '{"cmd":"inject","fault":{"kind":"defect","defect":"pending","lba":1000}}' |
+    sudo socat - UNIX-CONNECT:/run/fauxblk/hdd0.sock
+```
 
 ## Profiles
 
-Profiles are TOML files under `profiles/` and are compiled into the binary.
-`fauxblk profiles show <name>` prints one; pass a path to `--profile` to use
-your own.
+Profiles are TOML files under `profiles/`, compiled into the binary. Use
+`fauxblk profiles show <name>` to print one, or pass a path to `--profile` to
+use your own.
+
+| class | profiles |
+|---|---|
+| HDD (CMR) | Seagate Exos X18, WD Ultrastar HC550, Toshiba MG09, Seagate IronWolf 8TB, WD Red Plus 8TB |
+| HDD (DM-SMR) | Seagate BarraCuda 2TB, WD Red 4TB EFAX |
+| HM-SMR | WD Ultrastar HC650, Seagate Exos X20z |
+| NVMe consumer | Samsung 990 PRO, WD Black SN770, Crucial P3 |
+| NVMe enterprise | Micron 7450 PRO, Samsung PM9A3, Solidigm D7-P5520 |
+
+There's also a `generic-*` profile for each class. Numbers come from vendor
+datasheets and published reviews where they exist. Seek times, inner track
+rates, cache sizes and the like often aren't published, so those are
+educated guesses, and each file says which is which. Identity strings match
+what real units report, so smartctl's drive database recognises them.
+
+A profile has these sections:
+
+- `[identity]`: model, firmware, serial pattern, OUI, PCI IDs
+- `[geometry]`: capacity, sector sizes
+- `[hdd]` (plus `[hdd.media_cache]` for DM-SMR), `[zoned]` or `[nvme]`
+  (plus `[nvme.slc_cache]` and `[nvme.thermal]`): the timing model
+- `[health]`: spare sectors, error recovery time, endurance
+
+## How it fits together
+
+```
+          fio, filesystems...             smartctl -d sat   nvme-cli
+                  |                              |              |
+             /dev/ublkbN                    /dev/fauxsgN  /dev/fauxnvmeN
+                  |  ublk (io_uring)             |   CUSE       |
+                  v                              v              v
+   +----------------------------------------------------------------------+
+   | Drive:  zone rules -> fault checks -> sparse file -> timing model   |
+   |         SMART / NVMe health, self-tests, sidecar state             |
+   +----------------------------------------------------------------------+
+                  ^
+            control socket  <-  fauxblk inject / status / clear
+```
+
+ublk only carries block I/O. It can't pass SG_IO or NVMe admin ioctls back
+to userspace, so management tools talk to a separate character device that
+fauxblk serves through CUSE from the same drive state.
+
+Completion times come from the timing model and are enforced with io_uring
+timeouts, so latency is real wall-clock latency.
+
+## Limitations
+
+- Pass the management device to tools explicitly. `nvme list` and
+  `smartctl --scan` walk sysfs and real device names, so they won't find
+  fauxblk drives. smartctl needs `-d sat`.
+- fauxblk can slow I/O down but can't make it faster than the storage under
+  the backing file. Emulating a fast NVMe drive on a file on a SATA SSD tops
+  out at the SATA SSD's speed once the page cache fills. Put backing files
+  on something faster than what you're emulating.
+- Very high IOPS (hundreds of thousands) are limited by the emulator's own
+  CPU cost.
+- The management devices only support 64-bit callers.
+- Write pointers and counters are saved every minute and on clean shutdown.
+  A `kill -9` can lose the last minute of zone state.
+
+## Tests
+
+```
+cargo test                              # unit tests, any OS
+sudo tests/integration/hdd-timing.sh    # Linux: needs ublk_drv, fio
+sudo tests/integration/nvme-timing.sh
+sudo tests/integration/smr-zones.sh
+sudo tests/integration/dmsmr.sh
+sudo tests/integration/faults.sh
+sudo tests/integration/mgmt.sh          # needs smartmontools, nvme-cli
+```
+
+The integration scripts take a profile name as their first argument.
 
 ## License
 
