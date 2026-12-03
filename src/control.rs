@@ -138,8 +138,15 @@ pub fn status(drive: &Drive) -> Value {
         .take(32)
         .map(|(&p, d)| json!({ "lba": geom.first_lba(p), "defect": d }))
         .collect();
+    let attached = drive.attached();
     json!({
         "name": st.name,
+        "pid": std::process::id(),
+        "unit": systemd_unit(),
+        "backing": drive.backing_path().canonicalize().unwrap_or_else(|_| drive.backing_path().to_path_buf()),
+        "size_bytes": st.size_bytes(),
+        "block_dev": attached.as_ref().map(|a| format!("/dev/ublkb{}", a.ublk_id)),
+        "mgmt_dev": attached.and_then(|a| a.mgmt_dev),
         "class": st.profile.class.to_string(),
         "profile": st.profile.name,
         "model": st.profile.identity.model,
@@ -160,6 +167,15 @@ pub fn status(drive: &Drive) -> Value {
         "wear": f.wear,
         "aging": f.aging,
     })
+}
+
+/// The systemd service we're running under, if any.
+fn systemd_unit() -> Option<String> {
+    let cg = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    cg.lines()
+        .filter_map(|l| l.rsplit('/').next())
+        .find(|c| c.ends_with(".service"))
+        .map(str::to_string)
 }
 
 /// Send one request to a running drive.
@@ -216,6 +232,9 @@ mod tests {
         let s = request(&sock, &Request::Status).unwrap();
         assert_eq!(s["pending_sectors"], 2);
         assert_eq!(s["defects"][0]["lba"], 96);
+        assert_eq!(s["pid"], std::process::id());
+        assert_eq!(s["backing"], img.canonicalize().unwrap().to_str().unwrap());
+        assert!(s["block_dev"].is_null());
 
         let err = request(
             &sock,

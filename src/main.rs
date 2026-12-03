@@ -379,7 +379,7 @@ fn run(backing: &Path, id: i32, opts: DriveOptions) -> Result<()> {
     use std::sync::atomic::{AtomicI32, Ordering};
     use std::time::Duration;
 
-    use fauxblk::drive::Drive;
+    use fauxblk::drive::{Attached, Drive};
     use fauxblk::linux::ublk;
     use signal_hook::consts::{SIGINT, SIGTERM};
 
@@ -419,10 +419,20 @@ fn run(backing: &Path, id: i32, opts: DriveOptions) -> Result<()> {
     ublk::run(drive.clone(), &ublk::UblkOptions { id }, move |id| {
         started_id.store(id, Ordering::SeqCst);
         log::info!("{name} is up as /dev/ublkb{id}");
-        match fauxblk::linux::spawn_mgmt_device(mgmt_drive, id) {
-            Ok(path) => log::info!("{name} management device is {path}"),
-            Err(e) => log::warn!("no management device for {name}: {e:#}"),
-        }
+        let mgmt_dev = match fauxblk::linux::spawn_mgmt_device(mgmt_drive.clone(), id) {
+            Ok(path) => {
+                log::info!("{name} management device is {path}");
+                Some(path)
+            }
+            Err(e) => {
+                log::warn!("no management device for {name}: {e:#}");
+                None
+            }
+        };
+        mgmt_drive.set_attached(Attached {
+            ublk_id: id,
+            mgmt_dev,
+        });
     })?;
     drive.close()?;
     Ok(())
