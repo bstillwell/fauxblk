@@ -9,6 +9,7 @@ use std::time::Instant;
 use anyhow::Result;
 
 use crate::backing::Backing;
+use crate::model::{self, MediaModel};
 use crate::state::{DriveState, sidecar_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,20 +45,44 @@ pub struct Drive {
     state: Mutex<DriveState>,
     /// When power-on time was last folded into the counters.
     last_tick: Mutex<Instant>,
+    model: Mutex<Box<dyn MediaModel>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DriveOptions {
+    /// Emulate media timing. Off completes everything as fast as the
+    /// backing file allows, which is handy for filling a drive.
+    pub timing: bool,
+}
+
+impl Default for DriveOptions {
+    fn default() -> Self {
+        DriveOptions { timing: true }
+    }
 }
 
 impl Drive {
     pub fn open(backing_path: &Path) -> Result<Drive> {
+        Self::open_with(backing_path, &DriveOptions::default())
+    }
+
+    pub fn open_with(backing_path: &Path, opts: &DriveOptions) -> Result<Drive> {
         let sidecar = sidecar_path(backing_path);
         let mut state = DriveState::load(&sidecar)?;
         let backing = Backing::open(backing_path, state.size_bytes())?;
         state.counters.power_cycles += 1;
         state.save(&sidecar)?;
+        let model: Box<dyn MediaModel> = if opts.timing {
+            model::for_profile(&state.profile, state.size_bytes())
+        } else {
+            Box::new(model::Instantaneous)
+        };
         Ok(Drive {
             backing,
             sidecar,
             state: Mutex::new(state),
             last_tick: Mutex::new(Instant::now()),
+            model: Mutex::new(model),
         })
     }
 
@@ -88,9 +113,14 @@ impl Drive {
             Ok(n) => n as i32,
             Err(e) => -e.raw_os_error().unwrap_or(libc::EIO),
         };
+        let complete_at = if result >= 0 {
+            self.model.lock().unwrap().submit(req, now)
+        } else {
+            now
+        };
         IoDone {
             result,
-            complete_at: now,
+            complete_at,
         }
     }
 
