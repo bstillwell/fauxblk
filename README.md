@@ -107,6 +107,22 @@ Useful `run` options:
 - `--selftest-speedup N` makes self-tests finish N times faster. A real
   extended test on an 18TB drive takes about a day.
 
+## Managing drives
+
+```
+sudo fauxblk list                  # running drives and their devices
+sudo fauxblk list --all            # plus stopped ones in /var/lib/fauxblk
+sudo fauxblk stop hdd0             # shut down cleanly, like Ctrl-C
+sudo fauxblk remove hdd0           # delete the image and its state
+sudo fauxblk remove --force hdd0   # stop it first if it's running
+```
+
+`remove` asks before deleting anything. `--yes` skips the question.
+Drives can be named, or given by image path if they live outside
+`/var/lib/fauxblk` (or pass `--dir`). For drives run by the
+`fauxblk@NAME` unit, `systemctl stop`/`disable` works too. `fauxblk stop`
+stops the unit, but it doesn't disable it.
+
 ## Injecting faults
 
 Talk to a running drive by name (or backing file path):
@@ -219,6 +235,7 @@ sudo tests/integration/smr-zones.sh
 sudo tests/integration/dmsmr.sh
 sudo tests/integration/faults.sh
 sudo tests/integration/mgmt.sh          # needs smartmontools, nvme-cli
+sudo tests/integration/manage.sh        # list, stop, remove
 ```
 
 The integration scripts take a profile name as their first argument.
