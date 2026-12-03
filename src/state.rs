@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
+use crate::fault::FaultState;
 use crate::profile::Profile;
 use crate::zones::ZoneSnapshot;
 
@@ -28,6 +29,8 @@ pub struct DriveState {
     pub counters: Counters,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zones: Option<ZoneSnapshot>,
+    #[serde(default)]
+    pub faults: FaultState,
 }
 
 /// Lifetime counters. These feed SMART / the NVMe health log.
@@ -61,6 +64,7 @@ impl DriveState {
             profile,
             counters: Counters::default(),
             zones: None,
+            faults: FaultState::default(),
         }
     }
 
