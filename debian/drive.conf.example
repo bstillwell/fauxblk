@@ -1,0 +1,9 @@
+# Per-drive settings for fauxblk@<name>.service.
+# Copy to /etc/fauxblk/<name>.conf; the drive itself lives in
+# /var/lib/fauxblk/<name>.img.
+
+# Extra arguments for `fauxblk run`, e.g. a fixed ublk id or faster self-tests.
+#FAUXBLK_ARGS="--id 0 --selftest-speedup 60"
+
+# Log level: error, warn, info, debug
+#RUST_LOG=info

@@ -1,0 +1,18 @@
+[Unit]
+Description=fauxblk emulated drive %i
+Documentation=https://github.com/bstillwell/fauxblk
+After=systemd-modules-load.service
+ConditionPathExists=/var/lib/fauxblk/%i.img
+
+[Service]
+Type=simple
+Environment=RUST_LOG=info
+EnvironmentFile=-/etc/fauxblk/%i.conf
+ExecStartPre=-/usr/sbin/modprobe -a ublk_drv cuse
+ExecStart=/usr/bin/fauxblk run $FAUXBLK_ARGS /var/lib/fauxblk/%i.img
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

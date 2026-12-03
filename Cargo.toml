@@ -27,3 +27,26 @@ io-uring = "0.7"
 libublk = "0.4"
 signal-hook = "0.3"
 smol = "2"
+
+[package.metadata.deb]
+maintainer = "Bryan Stillwell <bryan.stillwell@clyso.com>"
+copyright = "Bryan Stillwell"
+section = "utils"
+priority = "optional"
+extended-description = """\
+fauxblk presents emulated SATA hard drives, NVMe SSDs and host-managed SMR \
+drives to Linux through ublk, each backed by a sparse file. Drives follow \
+the timing of the real models they are based on, answer smartctl and \
+nvme-cli through companion CUSE devices, and accept injected faults such as \
+pending sectors, bit-rot and drive death."""
+depends = "$auto"
+recommends = "smartmontools, nvme-cli"
+suggests = "fio"
+maintainer-scripts = "debian/"
+assets = [
+    ["target/release/fauxblk", "usr/bin/", "755"],
+    ["debian/fauxblk@.service", "usr/lib/systemd/system/", "644"],
+    ["debian/modules-load.conf", "usr/lib/modules-load.d/fauxblk.conf", "644"],
+    ["debian/drive.conf.example", "usr/share/doc/fauxblk/examples/drive.conf", "644"],
+    ["README.md", "usr/share/doc/fauxblk/", "644"],
+]
