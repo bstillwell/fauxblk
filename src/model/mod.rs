@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use crate::drive::IoReq;
 use crate::profile::{DriveClass, Profile};
 
+pub mod dmsmr;
 pub mod hdd;
 pub mod nvme;
 
@@ -36,7 +37,11 @@ pub fn for_profile(p: &Profile, size_bytes: u64) -> Box<dyn MediaModel> {
     match p.class {
         DriveClass::Hdd | DriveClass::SmrHm => {
             let h = p.hdd.as_ref().expect("validated hdd profile");
-            Box::new(hdd::HddModel::new(h, size_bytes, Instant::now()))
+            let model = hdd::HddModel::new(h, size_bytes, Instant::now());
+            match &h.media_cache {
+                Some(mc) => Box::new(dmsmr::DmSmrModel::new(model, h, mc, size_bytes)),
+                None => Box::new(model),
+            }
         }
         DriveClass::Nvme => {
             let n = p.nvme.as_ref().expect("validated nvme profile");

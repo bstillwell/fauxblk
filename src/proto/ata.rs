@@ -150,6 +150,9 @@ pub fn identify(id: &Ident, h: &Health) -> Vec<u8> {
     for w in 65..=68 {
         set_word(&mut d, w, 120);
     }
+    if id.dm_smr {
+        set_word(&mut d, 69, 0x0002); // device managed zoned
+    }
     set_word(&mut d, 75, 31); // NCQ depth - 1
     set_word(&mut d, 76, 0x010e); // NCQ, SATA 1.5/3/6 Gb/s
     set_word(&mut d, 77, 0x0006); // running at 6 Gb/s

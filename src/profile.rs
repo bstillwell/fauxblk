@@ -161,6 +161,30 @@ pub struct HddPerf {
     pub cache_mib: u32,
     #[serde(default = "default_true")]
     pub write_cache: bool,
+    /// Device-managed SMR: a persistent CMR cache in front of shingled
+    /// bands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_cache: Option<MediaCache>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaCache {
+    pub size_gib: f64,
+    /// Shingled band size: the unit the drive rewrites when cleaning.
+    #[serde(default = "default_band_mib")]
+    pub band_mib: u32,
+    /// How fast the drive cleans the cache back into bands while idle.
+    #[serde(default = "default_clean_mbps")]
+    pub clean_mbps: f64,
+}
+
+fn default_band_mib() -> u32 {
+    30
+}
+
+fn default_clean_mbps() -> f64 {
+    20.0
 }
 
 fn default_cache_mib() -> u32 {
@@ -420,9 +444,11 @@ macro_rules! builtin_profiles {
 
 builtin_profiles! {
     "hdd/generic-hdd.toml",
+    "hdd/seagate-barracuda-2tb.toml",
     "hdd/seagate-exos-x18.toml",
     "hdd/seagate-ironwolf-8tb.toml",
     "hdd/toshiba-mg09.toml",
+    "hdd/wdc-red-4tb-efax.toml",
     "hdd/wdc-red-plus-8tb.toml",
     "hdd/wdc-ultrastar-hc550.toml",
     "smr/generic-smr-hm.toml",
