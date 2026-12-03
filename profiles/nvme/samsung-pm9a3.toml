@@ -1,0 +1,43 @@
+# Datasheet figures; QD1 latencies are estimates.
+name = "samsung-pm9a3"
+class = "nvme"
+description = "Samsung PM9A3 1.92TB enterprise U.2 (TLC, PLP)"
+
+[identity]
+vendor = "Samsung"
+model = "SAMSUNG MZQL21T9HCJR-00A07"
+firmware = "GDC5602Q"
+serial_prefix = "S64H"
+serial_len = 14
+oui = 0x002538
+pci_vendor_id = 0x144d
+pci_subsys_vendor_id = 0x144d
+
+[geometry]
+capacity = "1.92TB"
+sectors = 3750748848
+logical_block_size = 512
+physical_block_size = 4096
+
+[nvme]
+read_latency_us = 80.0
+write_latency_us = 20.0
+seq_read_mbps = 6800.0
+seq_write_mbps = 2700.0
+rand_read_iops = 850000
+rand_write_iops = 130000
+dram = true
+plp = true
+
+[nvme.thermal]
+idle_c = 35.0
+load_c = 74.0
+throttle_c = 80.0
+warning_c = 80.0
+critical_c = 83.0
+
+[health]
+spare_sectors = 524288
+error_recovery_ms = 100
+marginal_read_ms = 1
+endurance_tbw = 3504.0

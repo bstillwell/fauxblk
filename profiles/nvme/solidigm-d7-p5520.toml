@@ -1,0 +1,43 @@
+# Product brief figures. Still reports itself as INTEL, as shipping units do.
+name = "solidigm-d7-p5520"
+class = "nvme"
+description = "Solidigm D7-P5520 1.92TB enterprise U.2 (TLC, PLP)"
+
+[identity]
+vendor = "Solidigm"
+model = "INTEL SSDPF2KX019T1M"
+firmware = "9CV10200"
+serial_prefix = "PHAX"
+serial_len = 18
+oui = 0x5cd2e4
+pci_vendor_id = 0x8086
+pci_subsys_vendor_id = 0x8086
+
+[geometry]
+capacity = "1.92TB"
+sectors = 3750748848
+logical_block_size = 512
+physical_block_size = 4096
+
+[nvme]
+read_latency_us = 75.0
+write_latency_us = 15.0
+seq_read_mbps = 5300.0
+seq_write_mbps = 1900.0
+rand_read_iops = 700000
+rand_write_iops = 114000
+dram = true
+plp = true
+
+[nvme.thermal]
+idle_c = 35.0
+load_c = 64.0
+throttle_c = 70.0
+warning_c = 70.0
+critical_c = 80.0
+
+[health]
+spare_sectors = 524288
+error_recovery_ms = 100
+marginal_read_ms = 1
+endurance_tbw = 3500.0

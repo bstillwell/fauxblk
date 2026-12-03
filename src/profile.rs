@@ -72,6 +72,8 @@ pub struct Health {
     pub error_recovery_ms: u64,
     /// Extra time to read a marginal sector that eventually succeeds.
     pub marginal_read_ms: u64,
+    /// Rated write endurance in TB written (SSDs), for wear reporting.
+    pub endurance_tbw: f64,
 }
 
 impl Default for Health {
@@ -80,6 +82,7 @@ impl Default for Health {
             spare_sectors: 4096,
             error_recovery_ms: 7000,
             marginal_read_ms: 150,
+            endurance_tbw: 0.0,
         }
     }
 }
@@ -417,8 +420,21 @@ macro_rules! builtin_profiles {
 
 builtin_profiles! {
     "hdd/generic-hdd.toml",
+    "hdd/seagate-exos-x18.toml",
+    "hdd/seagate-ironwolf-8tb.toml",
+    "hdd/toshiba-mg09.toml",
+    "hdd/wdc-red-plus-8tb.toml",
+    "hdd/wdc-ultrastar-hc550.toml",
     "smr/generic-smr-hm.toml",
+    "smr/seagate-exos-x20z.toml",
+    "smr/wdc-ultrastar-hc650.toml",
     "nvme/generic-nvme.toml",
+    "nvme/crucial-p3.toml",
+    "nvme/micron-7450-pro.toml",
+    "nvme/samsung-990-pro.toml",
+    "nvme/samsung-pm9a3.toml",
+    "nvme/solidigm-d7-p5520.toml",
+    "nvme/wdc-sn770.toml",
 }
 
 /// All profiles compiled into the binary.

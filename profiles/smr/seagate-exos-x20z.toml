@@ -1,0 +1,38 @@
+# Rate, cache and sector count from the product manual. The drive reports no open zone limit. Firmware, zone layout and seek times are estimates.
+name = "seagate-exos-x20z"
+class = "smr-hm"
+description = "Seagate Exos X20z 20TB host-managed SMR"
+
+[identity]
+vendor = "Seagate"
+model = "ST20000NM001J"
+family = "Seagate Exos X20z"
+firmware = "SN01"
+serial_prefix = "ZVT"
+serial_len = 8
+oui = 0x000c50
+
+[geometry]
+capacity = "20TB"
+sectors = 39063650304
+logical_block_size = 512
+physical_block_size = 4096
+
+[hdd]
+rpm = 7200
+outer_mbps = 260.0
+inner_mbps = 125.0
+track_to_track_ms = 1.0
+avg_seek_ms = 8.0
+full_stroke_ms = 16.0
+cache_mib = 256
+
+[zoned]
+zone_size = "256MiB"
+conventional_zones = 700
+max_open_zones = 0
+
+[health]
+spare_sectors = 8192
+error_recovery_ms = 7000
+marginal_read_ms = 150

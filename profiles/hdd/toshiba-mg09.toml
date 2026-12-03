@@ -1,0 +1,33 @@
+# Rates and cache from the product manual; seek times and inner rate are estimates.
+name = "toshiba-mg09"
+class = "hdd"
+description = "Toshiba MG09 18TB enterprise 7200 rpm"
+
+[identity]
+vendor = "Toshiba"
+model = "TOSHIBA MG09ACA18TE"
+family = "Toshiba MG09ACA... Enterprise Capacity HDD"
+firmware = "0104"
+serial_prefix = ""
+serial_len = 12
+oui = 0x000039
+
+[geometry]
+capacity = "18TB"
+sectors = 35156656128
+logical_block_size = 512
+physical_block_size = 4096
+
+[hdd]
+rpm = 7200
+outer_mbps = 281.0
+inner_mbps = 135.0
+track_to_track_ms = 1.0
+avg_seek_ms = 8.0
+full_stroke_ms = 16.0
+cache_mib = 512
+
+[health]
+spare_sectors = 8192
+error_recovery_ms = 7000
+marginal_read_ms = 150

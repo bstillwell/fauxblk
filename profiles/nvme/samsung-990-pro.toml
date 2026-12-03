@@ -1,0 +1,47 @@
+# Spec sheet figures, Tom's Hardware SLC/post-cache measurements. Recovery rate and thermal curve are estimates.
+name = "samsung-990-pro"
+class = "nvme"
+description = "Samsung 990 PRO 2TB consumer PCIe 4.0 (TLC, DRAM)"
+
+[identity]
+vendor = "Samsung"
+model = "Samsung SSD 990 PRO 2TB"
+firmware = "4B2QJXD7"
+serial_prefix = "S6B0NL0W"
+serial_len = 14
+oui = 0x002538
+pci_vendor_id = 0x144d
+pci_subsys_vendor_id = 0x144d
+
+[geometry]
+capacity = "2TB"
+logical_block_size = 512
+physical_block_size = 4096
+
+[nvme]
+read_latency_us = 45.0
+write_latency_us = 12.5
+seq_read_mbps = 7450.0
+seq_write_mbps = 6900.0
+rand_read_iops = 1400000
+rand_write_iops = 1550000
+dram = true
+
+[nvme.slc_cache]
+static_gib = 9.3
+dynamic_gib = 210.0
+post_cache_mbps = 1400.0
+recovery_mbps = 1000.0
+
+[nvme.thermal]
+idle_c = 40.0
+load_c = 88.0
+throttle_c = 81.0
+warning_c = 82.0
+critical_c = 85.0
+
+[health]
+spare_sectors = 262144
+error_recovery_ms = 250
+marginal_read_ms = 2
+endurance_tbw = 1200.0

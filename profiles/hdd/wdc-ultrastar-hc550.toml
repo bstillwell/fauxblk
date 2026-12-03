@@ -1,0 +1,33 @@
+# Rates and cache from the datasheet; seek times and inner rate are estimates.
+name = "wdc-ultrastar-hc550"
+class = "hdd"
+description = "WD Ultrastar DC HC550 18TB enterprise 7200 rpm"
+
+[identity]
+vendor = "Western Digital"
+model = "WDC  WUH721818ALE6L4"
+family = "Western Digital Ultrastar DC HC550"
+firmware = "PCGNW232"
+serial_prefix = ""
+serial_len = 8
+oui = 0x000cca
+
+[geometry]
+capacity = "18TB"
+sectors = 35156656128
+logical_block_size = 512
+physical_block_size = 4096
+
+[hdd]
+rpm = 7200
+outer_mbps = 269.0
+inner_mbps = 130.0
+track_to_track_ms = 0.8
+avg_seek_ms = 8.0
+full_stroke_ms = 16.0
+cache_mib = 512
+
+[health]
+spare_sectors = 8192
+error_recovery_ms = 7000
+marginal_read_ms = 150

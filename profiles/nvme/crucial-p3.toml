@@ -1,0 +1,48 @@
+# Spec sheet figures; Tom's Hardware measured the QLC cliff at ~100MB/s. IOPS, latency and recovery are estimates.
+name = "crucial-p3"
+class = "nvme"
+description = "Crucial P3 2TB consumer PCIe 3.0 (QLC, DRAM-less)"
+
+[identity]
+vendor = "Micron"
+model = "CT2000P3SSD8"
+firmware = "P9CR30A"
+serial_prefix = "2238"
+serial_len = 12
+oui = 0x00a075
+pci_vendor_id = 0xc0a9
+pci_subsys_vendor_id = 0xc0a9
+
+[geometry]
+capacity = "2TB"
+logical_block_size = 512
+physical_block_size = 4096
+
+[nvme]
+read_latency_us = 80.0
+write_latency_us = 20.0
+seq_read_mbps = 3500.0
+seq_write_mbps = 3000.0
+rand_read_iops = 650000
+rand_write_iops = 700000
+dram = false
+hmb_mib = 64
+
+[nvme.slc_cache]
+static_gib = 12.0
+dynamic_gib = 512.0
+post_cache_mbps = 100.0
+recovery_mbps = 200.0
+
+[nvme.thermal]
+idle_c = 38.0
+load_c = 88.0
+throttle_c = 83.0
+warning_c = 85.0
+critical_c = 95.0
+
+[health]
+spare_sectors = 131072
+error_recovery_ms = 400
+marginal_read_ms = 4
+endurance_tbw = 440.0

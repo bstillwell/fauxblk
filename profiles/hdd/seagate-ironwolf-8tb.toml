@@ -1,0 +1,32 @@
+# Outer rate, cache and track-to-track from Seagate docs; the rest are estimates.
+name = "seagate-ironwolf-8tb"
+class = "hdd"
+description = "Seagate IronWolf 8TB NAS 7200 rpm"
+
+[identity]
+vendor = "Seagate"
+model = "ST8000VN004-2M2101"
+family = "Seagate IronWolf"
+firmware = "SC60"
+serial_prefix = "ZA"
+serial_len = 8
+oui = 0x000c50
+
+[geometry]
+capacity = "8TB"
+logical_block_size = 512
+physical_block_size = 4096
+
+[hdd]
+rpm = 7200
+outer_mbps = 210.0
+inner_mbps = 100.0
+track_to_track_ms = 1.0
+avg_seek_ms = 8.5
+full_stroke_ms = 17.0
+cache_mib = 256
+
+[health]
+spare_sectors = 4096
+error_recovery_ms = 7000
+marginal_read_ms = 150
