@@ -1,0 +1,38 @@
+# 4Kn model. Rate and cache from the datasheet; zone layout follows the HC620, seek times are estimates.
+name = "wdc-ultrastar-hc650"
+class = "smr-hm"
+description = "WD Ultrastar DC HC650 20TB host-managed SMR"
+
+[identity]
+vendor = "Western Digital"
+model = "WDC  WSH722020ALN6L4"
+family = "Western Digital Ultrastar DC HC650"
+firmware = "PCGMT421"
+serial_prefix = ""
+serial_len = 8
+oui = 0x000cca
+
+[geometry]
+capacity = "20TB"
+sectors = 4882956288
+logical_block_size = 4096
+physical_block_size = 4096
+
+[hdd]
+rpm = 7200
+outer_mbps = 250.0
+inner_mbps = 120.0
+track_to_track_ms = 0.8
+avg_seek_ms = 8.0
+full_stroke_ms = 16.0
+cache_mib = 512
+
+[zoned]
+zone_size = "256MiB"
+conventional_zones = 700
+max_open_zones = 128
+
+[health]
+spare_sectors = 8192
+error_recovery_ms = 7000
+marginal_read_ms = 150

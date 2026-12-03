@@ -426,6 +426,8 @@ builtin_profiles! {
     "hdd/wdc-red-plus-8tb.toml",
     "hdd/wdc-ultrastar-hc550.toml",
     "smr/generic-smr-hm.toml",
+    "smr/seagate-exos-x20z.toml",
+    "smr/wdc-ultrastar-hc650.toml",
     "nvme/generic-nvme.toml",
 }
 
