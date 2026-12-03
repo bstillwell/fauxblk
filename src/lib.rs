@@ -4,6 +4,7 @@ pub mod model;
 pub mod profile;
 pub mod size;
 pub mod state;
+pub mod zones;
 
 #[cfg(target_os = "linux")]
 pub mod linux;

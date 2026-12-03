@@ -11,6 +11,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 use crate::profile::Profile;
+use crate::zones::ZoneSnapshot;
 
 const STATE_VERSION: u32 = 1;
 
@@ -25,6 +26,8 @@ pub struct DriveState {
     pub profile: Profile,
     #[serde(default)]
     pub counters: Counters,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zones: Option<ZoneSnapshot>,
 }
 
 /// Lifetime counters. These feed SMART / the NVMe health log.
@@ -54,9 +57,10 @@ impl DriveState {
             serial,
             wwn,
             created: now_secs(),
-            sectors: profile.geometry.sectors(),
+            sectors: usable_sectors(&profile),
             profile,
             counters: Counters::default(),
+            zones: None,
         }
     }
 
@@ -88,6 +92,18 @@ impl DriveState {
         std::fs::rename(&tmp, path)
             .with_context(|| format!("renaming {} into place", tmp.display()))?;
         Ok(())
+    }
+}
+
+/// Zoned drives expose a whole number of zones, like real HM-SMR drives do.
+fn usable_sectors(p: &Profile) -> u64 {
+    let sectors = p.geometry.sectors();
+    match &p.zoned {
+        Some(z) => {
+            let per_zone = z.zone_size.bytes() / p.geometry.logical_block_size as u64;
+            sectors - sectors % per_zone
+        }
+        None => sectors,
     }
 }
 
