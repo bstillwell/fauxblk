@@ -2,6 +2,7 @@
 name = "fauxblk"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 license = "GPL-2.0-only"
 description = "Emulated SATA HDD, NVMe and host-managed SMR drives on top of ublk"
 repository = "https://github.com/bstillwell/fauxblk"
