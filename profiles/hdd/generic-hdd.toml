@@ -1,0 +1,25 @@
+name = "generic-hdd"
+class = "hdd"
+description = "Generic 7200 rpm 8TB SATA drive"
+
+[identity]
+vendor = "FAUX"
+model = "FAUX HDD 8TB"
+firmware = "FX01"
+serial_prefix = "FXH"
+serial_len = 12
+oui = 0x0afa0b  # locally administered, not a real vendor
+
+[geometry]
+capacity = "8TB"
+logical_block_size = 512
+physical_block_size = 4096
+
+[hdd]
+rpm = 7200
+outer_mbps = 230.0
+inner_mbps = 110.0
+track_to_track_ms = 0.8
+avg_seek_ms = 8.5
+full_stroke_ms = 17.0
+cache_mib = 256

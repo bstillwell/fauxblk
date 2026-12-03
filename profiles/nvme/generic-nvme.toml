@@ -1,0 +1,25 @@
+name = "generic-nvme"
+class = "nvme"
+description = "Generic PCIe 4.0 TLC 2TB SSD"
+
+[identity]
+vendor = "FAUX"
+model = "FAUX NVMe SSD 2TB"
+firmware = "FX010001"
+serial_prefix = "FXN"
+serial_len = 14
+oui = 0x0afa0b  # locally administered, not a real vendor
+
+[geometry]
+capacity = "2TB"
+logical_block_size = 512
+physical_block_size = 4096
+
+[nvme]
+read_latency_us = 70.0
+write_latency_us = 20.0
+seq_read_mbps = 5000.0
+seq_write_mbps = 4200.0
+rand_read_iops = 700000
+rand_write_iops = 650000
+dram = true
