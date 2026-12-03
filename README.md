@@ -43,6 +43,33 @@ cargo build --release
 The portable parts (profiles, timing models, protocol handling) build and
 test on any Unix with `cargo test`.
 
+## Installing on Ubuntu/Debian
+
+CI builds a `.deb` for every push. It's attached to each tagged release
+and available as the `fauxblk-deb` artifact on other runs. It installs on
+Ubuntu 22.04 or newer, as long as the running kernel is 6.6 or later. To
+build one yourself:
+
+```
+cargo install cargo-deb
+cargo deb                    # target/debian/fauxblk_<version>_amd64.deb
+sudo apt install ./target/debian/fauxblk_*.deb
+```
+
+The package loads `ublk_drv` and `cuse` at boot and ships a systemd
+template unit. `fauxblk@NAME` serves `/var/lib/fauxblk/NAME.img`, and
+`/etc/fauxblk/NAME.conf` can pass extra `run` options (see
+`/usr/share/doc/fauxblk/examples/drive.conf`):
+
+```
+sudo fauxblk create -p seagate-exos-x18 /var/lib/fauxblk/hdd0.img
+sudo systemctl enable --now fauxblk@hdd0
+sudo fauxblk status hdd0
+```
+
+Removing the package stops running drives but leaves the images in
+`/var/lib/fauxblk`.
+
 ## Quick start
 
 ```
