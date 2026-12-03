@@ -7,10 +7,19 @@ use crate::drive::IoReq;
 use crate::profile::{DriveClass, Profile};
 
 pub mod hdd;
+pub mod nvme;
 
 pub trait MediaModel: Send {
     /// Account for `req` arriving at `now` and return when it completes.
     fn submit(&mut self, req: &IoReq, now: Instant) -> Instant;
+
+    /// Tell the model how full the drive is (0.0 to 1.0).
+    fn set_utilization(&mut self, _fraction: f64) {}
+
+    /// Current temperature, for models that track one.
+    fn temperature_c(&mut self, _now: Instant) -> Option<f64> {
+        None
+    }
 }
 
 /// Completes everything immediately. Used for classes without a model yet
@@ -29,7 +38,10 @@ pub fn for_profile(p: &Profile, size_bytes: u64) -> Box<dyn MediaModel> {
             let h = p.hdd.as_ref().expect("validated hdd profile");
             Box::new(hdd::HddModel::new(h, size_bytes, Instant::now()))
         }
-        DriveClass::Nvme => Box::new(Instantaneous),
+        DriveClass::Nvme => {
+            let n = p.nvme.as_ref().expect("validated nvme profile");
+            Box::new(nvme::NvmeModel::new(n, Instant::now()))
+        }
     }
 }
 
