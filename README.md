@@ -35,6 +35,10 @@ fauxblk create --profile generic-nvme --capacity 1TB \
     --set nvme.read_latency_us=90 /var/lib/fauxblk/nvme0.img
 
 fauxblk info /var/lib/fauxblk/hdd0.img
+
+# serve it as /dev/ublkbN until interrupted (needs root and ublk_drv)
+sudo modprobe ublk_drv
+sudo fauxblk run /var/lib/fauxblk/hdd0.img
 ```
 
 Drive state (serial number, the profile the drive was created with, wear
