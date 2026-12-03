@@ -1,0 +1,39 @@
+# Device-managed SMR. Rate and cache from the datasheet; media cache size,
+# band size and seek times are estimates (no published figures).
+name = "seagate-barracuda-2tb"
+class = "hdd"
+description = "Seagate BarraCuda 2TB desktop 7200 rpm (DM-SMR)"
+
+[identity]
+vendor = "Seagate"
+model = "ST2000DM008-2FR102"
+family = "Seagate BarraCuda 3.5 (SMR)"
+firmware = "0001"
+serial_prefix = "ZFL"
+serial_len = 8
+oui = 0x000c50
+
+[geometry]
+capacity = "2TB"
+logical_block_size = 512
+physical_block_size = 4096
+
+[hdd]
+rpm = 7200
+outer_mbps = 220.0
+inner_mbps = 110.0
+track_to_track_ms = 1.0
+avg_seek_ms = 8.5
+full_stroke_ms = 17.0
+cache_mib = 256
+
+[hdd.media_cache]
+size_gib = 15.0
+band_mib = 30
+clean_mbps = 25.0
+
+[health]
+spare_sectors = 2048
+# desktop drive, no ERC: it keeps retrying for a long time
+error_recovery_ms = 20000
+marginal_read_ms = 200

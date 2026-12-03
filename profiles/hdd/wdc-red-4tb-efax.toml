@@ -1,0 +1,39 @@
+# The WD Red that got WD into trouble for shipping DM-SMR into NAS boxes.
+# Rate and cache from the datasheet; media cache size, band size and seek
+# times are estimates.
+name = "wdc-red-4tb-efax"
+class = "hdd"
+description = "WD Red 4TB NAS 5400 rpm (DM-SMR)"
+
+[identity]
+vendor = "Western Digital"
+model = "WDC WD40EFAX-68JH4N0"
+family = "Western Digital Red (SMR)"
+firmware = "82.00A82"
+serial_prefix = "WD-WX"
+serial_len = 14
+oui = 0x0014ee
+
+[geometry]
+capacity = "4TB"
+logical_block_size = 512
+physical_block_size = 4096
+
+[hdd]
+rpm = 5400
+outer_mbps = 180.0
+inner_mbps = 85.0
+track_to_track_ms = 1.0
+avg_seek_ms = 11.0
+full_stroke_ms = 21.0
+cache_mib = 256
+
+[hdd.media_cache]
+size_gib = 30.0
+band_mib = 30
+clean_mbps = 20.0
+
+[health]
+spare_sectors = 2048
+error_recovery_ms = 7000
+marginal_read_ms = 200
