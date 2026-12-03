@@ -256,6 +256,7 @@ impl FaultState {
             .map(|(&p, &d)| (p, d))
             .collect();
         let mut extra = Duration::ZERO;
+        let mut remapped = 0u64;
         for (p, d) in hits {
             let can_remap = self.counters.reallocated < h.spare_sectors;
             if d == Defect::Bad || !can_remap {
@@ -270,7 +271,12 @@ impl FaultState {
             self.defects.remove(&p);
             self.counters.reallocated += 1;
             self.counters.reallocation_events += 1;
-            extra += Duration::from_millis(h.marginal_read_ms.max(1) * 2);
+            remapped += 1;
+        }
+        if remapped > 0 {
+            // Write, verify, then move to a spare: about one extra pass over
+            // the track, plus a little per sector.
+            extra += Duration::from_millis(15 + remapped - 1);
         }
         extra += self.latency_spike();
         Verdict::Proceed(extra)

@@ -6,7 +6,8 @@ use std::os::fd::FromRawFd;
 use std::os::unix::fs::FileExt;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
@@ -19,6 +20,12 @@ use crate::profile::DriveClass;
 use crate::zones::BLK_ZONE_SIZE;
 
 const IO_BUF_BYTES: u32 = 1 << 20;
+
+/// Set when shutting down, so requests parked on a long emulated delay
+/// (a hang, slow error recovery) finish now instead of holding up the
+/// device teardown.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+const SLEEP_SLICE: Duration = Duration::from_millis(250);
 
 pub struct UblkOptions {
     /// Requested device id, -1 to let the kernel pick.
@@ -86,6 +93,7 @@ pub fn run(
 
 /// Ask a running device to shut down; [`run`] returns once its queues exit.
 pub fn stop(dev_id: i32) -> Result<()> {
+    STOPPING.store(true, Ordering::SeqCst);
     UblkCtrl::new_simple(dev_id)?.kill_dev()?;
     Ok(())
 }
@@ -269,14 +277,16 @@ async fn handle_io(
 /// it's finished. Using an io_uring timeout keeps everything on the one
 /// event loop.
 async fn sleep_until(when: Instant) {
-    let now = Instant::now();
-    if when <= now {
-        return;
+    loop {
+        let now = Instant::now();
+        if when <= now || STOPPING.load(Ordering::Relaxed) {
+            return;
+        }
+        let d = (when - now).min(SLEEP_SLICE);
+        let ts = io_uring::types::Timespec::new()
+            .sec(d.as_secs())
+            .nsec(d.subsec_nanos());
+        let sqe = io_uring::opcode::Timeout::new(&ts).build();
+        let _ = ublk_submit_sqe_async(sqe, UblkUringData::Target as u64).await;
     }
-    let d = when - now;
-    let ts = io_uring::types::Timespec::new()
-        .sec(d.as_secs())
-        .nsec(d.subsec_nanos());
-    let sqe = io_uring::opcode::Timeout::new(&ts).build();
-    let _ = ublk_submit_sqe_async(sqe, UblkUringData::Target as u64).await;
 }

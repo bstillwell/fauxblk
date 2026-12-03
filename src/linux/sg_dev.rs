@@ -8,7 +8,8 @@ use std::time::Instant;
 use super::cuse::{IoctlHandler, IoctlReply, u32_at, u64_at};
 use crate::drive::Drive;
 use crate::proto::Ident;
-use crate::proto::scsi::{self, ScsiResult};
+use crate::proto::sat;
+use crate::proto::scsi::ScsiResult;
 
 const SG_IO: u32 = 0x2285;
 const SG_GET_VERSION_NUM: u32 = 0x2282;
@@ -32,10 +33,12 @@ impl SgDevice {
         SgDevice { drive }
     }
 
-    fn run(&self, cdb: &[u8], data_out: &[u8], data_in_len: usize) -> ScsiResult {
+    fn run(&self, cdb: &[u8], data_in_len: usize) -> ScsiResult {
         let id = Ident::from_state(&self.drive.state());
-        let _ = data_out;
-        scsi::execute(&id, cdb, data_in_len)
+        let health = self.drive.ata_health();
+        let (r, action) = sat::execute(&id, &health, cdb, data_in_len);
+        self.drive.apply(action);
+        r
     }
 }
 
@@ -131,14 +134,9 @@ impl SgDevice {
         let Some(cdb) = input.get(HDR..HDR + h.cmd_len) else {
             return IoctlReply::Error(libc::EINVAL);
         };
-        let data_out = if h.data_out() {
-            &input[HDR + h.cmd_len..]
-        } else {
-            &[][..]
-        };
         let start = Instant::now();
         let data_in_len = if h.data_in() { h.dxfer_len } else { 0 };
-        let r = self.run(cdb, data_out, data_in_len);
+        let r = self.run(cdb, data_in_len);
 
         let mut hdr = input[..HDR].to_vec();
         let sb_len = r.sense.len().min(h.mx_sb_len);

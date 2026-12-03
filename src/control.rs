@@ -196,7 +196,16 @@ mod tests {
         let st = DriveState::new("d", Profile::find("generic-hdd").unwrap());
         Backing::create(&img, st.size_bytes()).unwrap();
         st.save(&sidecar_path(&img)).unwrap();
-        let drive = Arc::new(Drive::open_with(&img, &DriveOptions { timing: false }).unwrap());
+        let drive = Arc::new(
+            Drive::open_with(
+                &img,
+                &DriveOptions {
+                    timing: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
 
         let sock = dir.path().join("d.sock");
         let guard = serve(drive, &sock).unwrap();
@@ -222,7 +231,16 @@ mod tests {
         );
 
         // a second server on the same socket is refused
-        let drive2 = Arc::new(Drive::open_with(&img, &DriveOptions { timing: false }).unwrap());
+        let drive2 = Arc::new(
+            Drive::open_with(
+                &img,
+                &DriveOptions {
+                    timing: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
         assert!(serve(drive2, &sock).is_err());
         drop(guard);
         assert!(!sock.exists());

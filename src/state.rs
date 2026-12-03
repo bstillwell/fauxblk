@@ -3,6 +3,7 @@
 //! serial number, the resolved profile it was created with, and (later) its
 //! wear and defect history.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fault::FaultState;
 use crate::profile::Profile;
+use crate::selftest::SelfTestRecord;
 use crate::zones::ZoneSnapshot;
 
 const STATE_VERSION: u32 = 1;
@@ -31,6 +33,14 @@ pub struct DriveState {
     pub zones: Option<ZoneSnapshot>,
     #[serde(default)]
     pub faults: FaultState,
+    #[serde(default = "yes")]
+    pub smart_enabled: bool,
+    #[serde(default)]
+    pub selftests: VecDeque<SelfTestRecord>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Lifetime counters. These feed SMART / the NVMe health log.
@@ -65,6 +75,8 @@ impl DriveState {
             counters: Counters::default(),
             zones: None,
             faults: FaultState::default(),
+            smart_enabled: true,
+            selftests: VecDeque::new(),
         }
     }
 
