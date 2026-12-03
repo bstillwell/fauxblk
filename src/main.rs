@@ -70,6 +70,19 @@ enum Cmd {
     /// Clear injected faults (all of them, or one kind: defects, latency,
     /// hang, die, read-only, wear, aging)
     Clear { drive: String, kind: Option<String> },
+    /// List running drives
+    #[command(visible_alias = "ls")]
+    List {
+        /// Also list stopped drives in --dir
+        #[arg(short, long)]
+        all: bool,
+        /// Where to look for stopped drives
+        #[arg(long, default_value = control::DEFAULT_DRIVE_DIR)]
+        dir: PathBuf,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Shut a running drive down
     Stop {
         drive: String,
@@ -242,6 +255,7 @@ fn main() -> Result<()> {
             control::request(&control::resolve(&drive)?, &Request::Clear { kind })?;
             Ok(())
         }
+        Cmd::List { all, dir, json } => list(all.then_some(dir.as_path()), json),
         Cmd::Stop {
             drive,
             timeout,
@@ -327,6 +341,101 @@ fn info(backing: &Path) -> Result<()> {
         p.geometry.logical_block_size
     );
     println!("allocated: {}", Capacity(b.allocated_bytes()?));
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct ListRow {
+    name: String,
+    state: &'static str,
+    class: String,
+    model: String,
+    size_bytes: Option<u64>,
+    block_dev: Option<String>,
+    mgmt_dev: Option<String>,
+    image: Option<PathBuf>,
+    pid: Option<u32>,
+    unit: Option<String>,
+}
+
+fn list(stopped_in: Option<&Path>, json: bool) -> Result<()> {
+    let str_of = |v: &serde_json::Value| v.as_str().map(str::to_string);
+    let mut rows: Vec<ListRow> = control::running(&control::run_dir())
+        .iter()
+        .map(|s| ListRow {
+            name: str_of(&s["name"]).unwrap_or_default(),
+            state: "running",
+            class: str_of(&s["class"]).unwrap_or_default(),
+            model: str_of(&s["model"]).unwrap_or_default(),
+            size_bytes: s["size_bytes"].as_u64(),
+            block_dev: str_of(&s["block_dev"]),
+            mgmt_dev: str_of(&s["mgmt_dev"]),
+            image: str_of(&s["backing"]).map(PathBuf::from),
+            pid: s["pid"].as_u64().map(|p| p as u32),
+            unit: str_of(&s["unit"]),
+        })
+        .collect();
+    if let Some(dir) = stopped_in {
+        let live: Vec<PathBuf> = rows.iter().filter_map(|r| r.image.clone()).collect();
+        for (image, st) in control::drives_in(dir)? {
+            let image = image.canonicalize().unwrap_or(image);
+            if live.contains(&image) {
+                continue;
+            }
+            rows.push(ListRow {
+                name: st.name.clone(),
+                state: "stopped",
+                class: st.profile.class.to_string(),
+                model: st.profile.identity.model.clone(),
+                size_bytes: Some(st.size_bytes()),
+                block_dev: None,
+                mgmt_dev: None,
+                image: Some(image),
+                pid: None,
+                unit: None,
+            });
+        }
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let dash = |o: &Option<String>| o.clone().unwrap_or_else(|| "-".into());
+    let mut table = vec![
+        [
+            "NAME", "STATE", "CLASS", "MODEL", "SIZE", "BLOCK", "MGMT", "IMAGE",
+        ]
+        .map(String::from),
+    ];
+    for r in &rows {
+        table.push([
+            r.name.clone(),
+            r.state.to_string(),
+            r.class.clone(),
+            r.model.clone(),
+            dash(&r.size_bytes.map(|b| Capacity(b).to_string())),
+            dash(&r.block_dev),
+            dash(&r.mgmt_dev),
+            dash(&r.image.as_ref().map(|p| p.display().to_string())),
+        ]);
+    }
+    let mut widths = [0usize; 8];
+    for row in &table {
+        for (w, c) in widths.iter_mut().zip(row) {
+            *w = (*w).max(c.len());
+        }
+    }
+    for row in &table {
+        let line: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect();
+        println!("{}", line.join("  ").trim_end());
+    }
     Ok(())
 }
 

@@ -16,6 +16,9 @@ use crate::fault::Fault;
 use crate::state::{DriveState, sidecar_path};
 
 pub const DEFAULT_RUN_DIR: &str = "/run/fauxblk";
+/// Where `list --all` and `remove` look for drives by name.
+pub const DEFAULT_DRIVE_DIR: &str = "/var/lib/fauxblk";
+const SIDECAR_SUFFIX: &str = ".fauxblk.json";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
@@ -217,6 +220,60 @@ pub fn request(socket: &Path, req: &Request) -> Result<Value> {
     }
 }
 
+/// Status of every drive with a live socket in `run_dir`, sorted by name.
+/// Sockets left behind by a drive that died are skipped.
+pub fn running(run_dir: &Path) -> Vec<Value> {
+    let mut socks: Vec<PathBuf> = match std::fs::read_dir(run_dir) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "sock"))
+            .collect(),
+        Err(_) => return Vec::new(),
+    };
+    socks.sort();
+    socks
+        .iter()
+        .filter_map(|sock| match request(sock, &Request::Status) {
+            Ok(st) => Some(st),
+            Err(e) => {
+                log::debug!("skipping {}: {e:#}", sock.display());
+                None
+            }
+        })
+        .collect()
+}
+
+/// Drives in `dir`, found by their sidecar files, sorted by path. Says
+/// nothing about whether they're running.
+pub fn drives_in(dir: &Path) -> Result<Vec<(PathBuf, DriveState)>> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    let mut out = Vec::new();
+    for entry in rd {
+        let side = entry?.path();
+        let Some(image) = side
+            .to_str()
+            .and_then(|s| s.strip_suffix(SIDECAR_SUFFIX))
+            .map(PathBuf::from)
+        else {
+            continue;
+        };
+        if !image.exists() {
+            log::warn!("{} has no image next to it", side.display());
+            continue;
+        }
+        match DriveState::load(&side) {
+            Ok(st) => out.push((image, st)),
+            Err(e) => log::warn!("{e:#}"),
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
 /// Wait for a stopping drive to finish. Its socket is the last thing to go,
 /// after the devices are torn down and the state is saved.
 pub fn wait_gone(socket: &Path, timeout: Duration) -> Result<()> {
@@ -300,6 +357,17 @@ mod tests {
             .unwrap(),
         );
         assert!(serve(drive2, &sock, Arc::new(|| {})).is_err());
+
+        // a socket nobody is listening on any more doesn't show up
+        drop(std::os::unix::net::UnixListener::bind(dir.path().join("stale.sock")).unwrap());
+        let live = running(dir.path());
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0]["name"], "d");
+        let found = drives_in(dir.path()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, img);
+        assert_eq!(found[0].1.name, "d");
+        assert!(drives_in(&dir.path().join("nope")).unwrap().is_empty());
 
         request(&sock, &Request::Stop).unwrap();
         assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
