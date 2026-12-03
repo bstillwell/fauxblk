@@ -38,6 +38,13 @@ start_drive() {
     return 1
 }
 
+# fio_json EXPR: evaluate EXPR with j bound to the first job in fio's JSON
+# output on stdin. fio sometimes prints notices before the JSON, so skip
+# ahead to the first brace.
+fio_json() {
+    python3 -c 'import json,sys; t=sys.stdin.read(); j=json.loads(t[t.index("{"):])["jobs"][0]; print(eval(sys.argv[1]))' "$1"
+}
+
 # fio_bw DEV RW BS OFFSET SECONDS [extra fio args...] -> prints MB/s
 fio_bw() {
     local dev=$1 rw=$2 bs=$3 off=$4 secs=$5
@@ -45,7 +52,7 @@ fio_bw() {
     fio --name=t --filename="$dev" --direct=1 --ioengine=libaio --rw="$rw" \
         --bs="$bs" --offset="$off" --time_based --runtime="$secs" \
         --output-format=json "$@" 2>/dev/null |
-        python3 -c 'import json,sys; j=json.load(sys.stdin)["jobs"][0]; print(round((j["read"]["bw_bytes"]+j["write"]["bw_bytes"])/1e6,1))'
+        fio_json 'round((j["read"]["bw_bytes"]+j["write"]["bw_bytes"])/1e6,1)'
 }
 
 # fio_iops DEV RW BS SECONDS [extra fio args...] -> prints IOPS
@@ -55,5 +62,5 @@ fio_iops() {
     fio --name=t --filename="$dev" --direct=1 --ioengine=libaio --rw="$rw" \
         --bs="$bs" --time_based --runtime="$secs" --randrepeat=0 \
         --output-format=json "$@" 2>/dev/null |
-        python3 -c 'import json,sys; j=json.load(sys.stdin)["jobs"][0]; print(round(j["read"]["iops"]+j["write"]["iops"]))'
+        fio_json 'round(j["read"]["iops"]+j["write"]["iops"])'
 }
