@@ -1,0 +1,142 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+
+use fauxblk::backing::Backing;
+use fauxblk::profile::{self, Profile};
+use fauxblk::size::Capacity;
+use fauxblk::state::{DriveState, sidecar_path};
+
+#[derive(Parser)]
+#[command(version, about = "Emulated SATA/NVMe/SMR drives on top of ublk")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Create a new drive backed by a sparse file
+    Create {
+        /// Path of the backing file to create
+        backing: PathBuf,
+        /// Builtin profile name or path to a profile TOML
+        #[arg(short, long, default_value = "generic-hdd")]
+        profile: String,
+        /// Override the profile's capacity (e.g. 4TB)
+        #[arg(short, long)]
+        capacity: Option<Capacity>,
+        /// Override a profile field, e.g. --set hdd.outer_mbps=250
+        #[arg(long = "set", value_name = "KEY=VALUE")]
+        overrides: Vec<String>,
+        /// Drive name; defaults to the backing file's stem
+        #[arg(short, long)]
+        name: Option<String>,
+    },
+    /// Show what's known about a drive
+    Info { backing: PathBuf },
+    /// List or show drive profiles
+    #[command(subcommand)]
+    Profiles(ProfilesCmd),
+}
+
+#[derive(Subcommand)]
+enum ProfilesCmd {
+    /// List builtin profiles
+    List,
+    /// Print a profile as TOML
+    Show { name: String },
+}
+
+fn main() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Create {
+            backing,
+            profile,
+            capacity,
+            overrides,
+            name,
+        } => create(&backing, &profile, capacity, &overrides, name),
+        Cmd::Info { backing } => info(&backing),
+        Cmd::Profiles(ProfilesCmd::List) => {
+            let mut all = profile::builtin();
+            all.sort_by(|a, b| (a.class as u8, &a.name).cmp(&(b.class as u8, &b.name)));
+            for p in all {
+                println!(
+                    "{:<28} {:<7} {:>8}  {}",
+                    p.name,
+                    p.class.to_string(),
+                    p.geometry.capacity.to_string(),
+                    p.description
+                );
+            }
+            Ok(())
+        }
+        Cmd::Profiles(ProfilesCmd::Show { name }) => {
+            print!("{}", toml::to_string_pretty(&Profile::find(&name)?)?);
+            Ok(())
+        }
+    }
+}
+
+fn create(
+    backing: &Path,
+    profile: &str,
+    capacity: Option<Capacity>,
+    overrides: &[String],
+    name: Option<String>,
+) -> Result<()> {
+    let mut prof = Profile::find(profile)?;
+    if let Some(c) = capacity {
+        prof.geometry.capacity = c;
+        prof.geometry.sectors = None;
+    }
+    for o in overrides {
+        prof.apply_override(o)?;
+    }
+    let name = match name {
+        Some(n) => n,
+        None => backing
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .context("can't derive a drive name from the backing path, use --name")?
+            .to_string(),
+    };
+    let side = sidecar_path(backing);
+    if side.exists() {
+        bail!("{} already exists", side.display());
+    }
+    let st = DriveState::new(&name, prof);
+    Backing::create(backing, st.size_bytes())
+        .with_context(|| format!("creating {}", backing.display()))?;
+    st.save(&side)?;
+    println!(
+        "created {} ({} {}, {} sectors, serial {})",
+        name, st.profile.class, st.profile.identity.model, st.sectors, st.serial
+    );
+    Ok(())
+}
+
+fn info(backing: &Path) -> Result<()> {
+    let st = DriveState::load(&sidecar_path(backing))?;
+    let b = Backing::open(backing, st.size_bytes())?;
+    let p = &st.profile;
+    println!("name:      {}", st.name);
+    println!("class:     {}", p.class);
+    println!("profile:   {}", p.name);
+    println!("model:     {}", p.identity.model);
+    println!("firmware:  {}", p.identity.firmware);
+    println!("serial:    {}", st.serial);
+    println!("wwn:       {:#018x}", st.wwn);
+    println!(
+        "capacity:  {} ({} x {} byte sectors)",
+        Capacity(st.size_bytes()),
+        st.sectors,
+        p.geometry.logical_block_size
+    );
+    println!("allocated: {}", Capacity(b.allocated_bytes()?));
+    Ok(())
+}
