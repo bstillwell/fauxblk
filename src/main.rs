@@ -93,6 +93,21 @@ enum Cmd {
         #[arg(long)]
         no_wait: bool,
     },
+    /// Delete a drive's image and state
+    #[command(visible_alias = "rm")]
+    Remove {
+        /// Drive name or image path
+        drive: String,
+        /// Stop the drive first if it's running
+        #[arg(short, long)]
+        force: bool,
+        /// Don't ask for confirmation
+        #[arg(short, long)]
+        yes: bool,
+        /// Where to look for drives given by name
+        #[arg(long, default_value = control::DEFAULT_DRIVE_DIR)]
+        dir: PathBuf,
+    },
     /// List or show drive profiles
     #[command(subcommand)]
     Profiles(ProfilesCmd),
@@ -265,6 +280,12 @@ fn main() -> Result<()> {
             let st = control::request(&sock, &Request::Status)?;
             stop(&sock, &st, (!no_wait).then(|| Duration::from_secs(timeout)))
         }
+        Cmd::Remove {
+            drive,
+            force,
+            yes,
+            dir,
+        } => remove(&drive, force, yes, &dir),
         Cmd::Profiles(ProfilesCmd::List) => {
             let mut all = profile::builtin();
             all.sort_by(|a, b| (a.class as u8, &a.name).cmp(&(b.class as u8, &b.name)));
@@ -436,6 +457,43 @@ fn list(stopped_in: Option<&Path>, json: bool) -> Result<()> {
             .collect();
         println!("{}", line.join("  ").trim_end());
     }
+    Ok(())
+}
+
+fn remove(drive: &str, force: bool, yes: bool, dir: &Path) -> Result<()> {
+    use std::io::IsTerminal;
+
+    let loc = control::locate(drive, &control::run_dir(), dir)?;
+    let name = &loc.state.name;
+    if loc.running.is_some() && !force {
+        bail!("{name} is running; stop it first or pass --force");
+    }
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            bail!("not deleting {name} without --yes");
+        }
+        let size = loc.state.size_bytes();
+        let allocated = Backing::open(&loc.image, size)
+            .and_then(|b| b.allocated_bytes())
+            .map(|a| format!(", {} allocated", Capacity(a)))
+            .unwrap_or_default();
+        eprint!(
+            "Delete {name} ({}, {}{allocated}) at {}? [y/N] ",
+            loc.state.profile.identity.model,
+            Capacity(size),
+            loc.image.display()
+        );
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            bail!("not deleted");
+        }
+    }
+    if let Some(st) = &loc.running {
+        stop(&loc.socket, st, Some(Duration::from_secs(60)))?;
+    }
+    control::delete(&loc.image)?;
+    println!("removed {name}");
     Ok(())
 }
 

@@ -274,6 +274,67 @@ pub fn drives_in(dir: &Path) -> Result<Vec<(PathBuf, DriveState)>> {
     Ok(out)
 }
 
+/// A drive found by [`locate`].
+pub struct Located {
+    pub image: PathBuf,
+    pub state: DriveState,
+    pub socket: PathBuf,
+    /// Its status, if it's running.
+    pub running: Option<Value>,
+}
+
+/// Find a drive by image path, by the name of a running drive, or by name
+/// in `dir`.
+pub fn locate(drive: &str, run_dir: &Path, dir: &Path) -> Result<Located> {
+    let by_path = Path::new(drive);
+    if sidecar_path(by_path).exists() {
+        return located(by_path.to_path_buf(), run_dir);
+    }
+    let sock = run_dir.join(format!("{drive}.sock"));
+    if let Ok(st) = request(&sock, &Request::Status) {
+        let Some(image) = st["backing"].as_str() else {
+            bail!("{drive} is running but didn't say where its image is; give the path instead");
+        };
+        return located(PathBuf::from(image), run_dir);
+    }
+    let in_dir = dir.join(format!("{drive}.img"));
+    if sidecar_path(&in_dir).exists() {
+        return located(in_dir, run_dir);
+    }
+    bail!(
+        "no drive called {drive}: it isn't running and there's no {}",
+        in_dir.display()
+    )
+}
+
+fn located(image: PathBuf, run_dir: &Path) -> Result<Located> {
+    let state = DriveState::load(&sidecar_path(&image))?;
+    let socket = run_dir.join(format!("{}.sock", state.name));
+    let canon = image.canonicalize().ok();
+    // Only count it as running if the drive on that socket is this image.
+    // Drives too old to report their image get the benefit of the doubt.
+    let running = request(&socket, &Request::Status).ok().filter(|st| {
+        st["backing"]
+            .as_str()
+            .is_none_or(|b| canon.as_deref() == Some(Path::new(b)))
+    });
+    Ok(Located {
+        image,
+        state,
+        socket,
+        running,
+    })
+}
+
+/// Delete a stopped drive's image and state.
+pub fn delete(image: &Path) -> Result<()> {
+    let side = sidecar_path(image);
+    std::fs::remove_file(image).with_context(|| format!("removing {}", image.display()))?;
+    std::fs::remove_file(&side).with_context(|| format!("removing {}", side.display()))?;
+    let _ = std::fs::remove_file(side.with_extension("json.tmp"));
+    Ok(())
+}
+
 /// Wait for a stopping drive to finish. Its socket is the last thing to go,
 /// after the devices are torn down and the state is saved.
 pub fn wait_gone(socket: &Path, timeout: Duration) -> Result<()> {
@@ -369,10 +430,23 @@ mod tests {
         assert_eq!(found[0].1.name, "d");
         assert!(drives_in(&dir.path().join("nope")).unwrap().is_empty());
 
+        let by_path = locate(img.to_str().unwrap(), dir.path(), dir.path()).unwrap();
+        assert!(by_path.running.is_some());
+        let by_name = locate("d", dir.path(), Path::new("/nonexistent")).unwrap();
+        assert_eq!(by_name.image, img.canonicalize().unwrap());
+        assert!(locate("other", dir.path(), dir.path()).is_err());
+
         request(&sock, &Request::Stop).unwrap();
         assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
         drop(guard);
         assert!(!sock.exists());
         wait_gone(&sock, Duration::from_secs(1)).unwrap();
+
+        // stopped: found by name in the drive directory, then deleted
+        let gone = locate("d", dir.path(), dir.path()).unwrap();
+        assert!(gone.running.is_none());
+        delete(&gone.image).unwrap();
+        assert!(!img.exists() && !sidecar_path(&img).exists());
+        assert!(locate("d", dir.path(), dir.path()).is_err());
     }
 }
