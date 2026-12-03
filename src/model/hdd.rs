@@ -272,6 +272,11 @@ impl MediaModel for HddModel {
                 self.dirty.clear();
                 d
             }
+            // Zone appends arrive here already turned into writes.
+            IoOp::ZoneAppend => self.write(req, now, qd),
+            // Zone management only touches metadata.
+            IoOp::ZoneOpen | IoOp::ZoneClose | IoOp::ZoneFinish => now + Duration::from_micros(200),
+            IoOp::ZoneReset | IoOp::ZoneResetAll => now + Duration::from_millis(1),
             // Not advertised for HDDs; nothing touches the media.
             IoOp::Discard | IoOp::WriteZeroes => now + Duration::from_micros(30),
         };

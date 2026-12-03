@@ -317,10 +317,32 @@ impl Profile {
             if zs == 0 || zs % g.physical_block_size as u64 != 0 || !zs.is_power_of_two() {
                 bail!("zoned.zone_size must be a power of two multiple of the block size");
             }
+            let nr = g.size_bytes() / zs;
+            if z.conventional_zones as u64 >= nr {
+                bail!(
+                    "{} conventional zones leaves no sequential zones on a {} zone drive",
+                    z.conventional_zones,
+                    nr
+                );
+            }
         } else if self.zoned.is_some() {
             bail!("[zoned] is only valid for smr-hm profiles");
         }
         Ok(())
+    }
+
+    /// Change the capacity, keeping the share of conventional zones on a
+    /// zoned drive the same.
+    pub fn set_capacity(&mut self, cap: Capacity) -> Result<()> {
+        let old = self.geometry.size_bytes();
+        self.geometry.capacity = cap;
+        self.geometry.sectors = None;
+        if let Some(z) = &mut self.zoned {
+            let scaled =
+                z.conventional_zones as f64 * self.geometry.size_bytes() as f64 / old as f64;
+            z.conventional_zones = (scaled.ceil() as u32).max(1);
+        }
+        self.validate()
     }
 
     /// Apply a `dotted.key=value` override, e.g. `hdd.outer_mbps=250` or
@@ -414,6 +436,17 @@ mod tests {
         assert!(p.apply_override("hdd.inner_mbps=9999").is_err());
         assert!(p.apply_override("hdd.nonsense=1").is_err());
         assert!(p.apply_override("no-equals-sign").is_err());
+    }
+
+    #[test]
+    fn capacity_change_scales_conventional_zones() {
+        let mut p = Profile::find("generic-smr-hm").unwrap();
+        let before = p.zoned.as_ref().unwrap().conventional_zones;
+        let ratio = 64e9 / p.geometry.size_bytes() as f64;
+        p.set_capacity("64GB".parse().unwrap()).unwrap();
+        let after = p.zoned.as_ref().unwrap().conventional_zones;
+        assert_eq!(after, (before as f64 * ratio).ceil() as u32);
+        assert!(p.apply_override("zoned.conventional_zones=100000").is_err());
     }
 
     #[test]
