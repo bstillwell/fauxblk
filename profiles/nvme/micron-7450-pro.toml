@@ -1,0 +1,43 @@
+# Product brief figures; write IOPS are steady state.
+name = "micron-7450-pro"
+class = "nvme"
+description = "Micron 7450 PRO 1.92TB enterprise M.2 (TLC, PLP)"
+
+[identity]
+vendor = "Micron"
+model = "Micron_7450_MTFDKBG1T9TFR"
+firmware = "E2MU200"
+serial_prefix = "22"
+serial_len = 12
+oui = 0x00a075
+pci_vendor_id = 0x1344
+pci_subsys_vendor_id = 0x1344
+
+[geometry]
+capacity = "1.92TB"
+sectors = 3750748848
+logical_block_size = 512
+physical_block_size = 4096
+
+[nvme]
+read_latency_us = 80.0
+write_latency_us = 15.0
+seq_read_mbps = 5000.0
+seq_write_mbps = 2400.0
+rand_read_iops = 735000
+rand_write_iops = 120000
+dram = true
+plp = true
+
+[nvme.thermal]
+idle_c = 35.0
+load_c = 71.0
+throttle_c = 77.0
+warning_c = 77.0
+critical_c = 85.0
+
+[health]
+spare_sectors = 524288
+error_recovery_ms = 100
+marginal_read_ms = 1
+endurance_tbw = 3650.0

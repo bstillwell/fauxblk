@@ -1,0 +1,48 @@
+# Spec sheet figures, Tom's Hardware cache measurements (~377GB, 560MB/s after, ~30GB/min recovery). Latency, HMB size and minimum cache are estimates.
+name = "wdc-sn770"
+class = "nvme"
+description = "WD Black SN770 1TB consumer PCIe 4.0 (TLC, DRAM-less)"
+
+[identity]
+vendor = "Western Digital"
+model = "WD_BLACK SN770 1TB"
+firmware = "731100WD"
+serial_prefix = "22"
+serial_len = 12
+oui = 0x001b44
+pci_vendor_id = 0x15b7
+pci_subsys_vendor_id = 0x15b7
+
+[geometry]
+capacity = "1TB"
+logical_block_size = 512
+physical_block_size = 4096
+
+[nvme]
+read_latency_us = 55.0
+write_latency_us = 15.0
+seq_read_mbps = 5150.0
+seq_write_mbps = 4900.0
+rand_read_iops = 740000
+rand_write_iops = 800000
+dram = false
+hmb_mib = 64
+
+[nvme.slc_cache]
+static_gib = 12.0
+dynamic_gib = 350.0
+post_cache_mbps = 560.0
+recovery_mbps = 500.0
+
+[nvme.thermal]
+idle_c = 38.0
+load_c = 90.0
+throttle_c = 82.0
+warning_c = 84.0
+critical_c = 88.0
+
+[health]
+spare_sectors = 131072
+error_recovery_ms = 250
+marginal_read_ms = 2
+endurance_tbw = 600.0
