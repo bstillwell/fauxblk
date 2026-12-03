@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+
+# Leave running drives alone on upgrade; they pick up the new binary on
+# their next restart.
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    systemctl stop 'fauxblk@*.service' || true
+fi

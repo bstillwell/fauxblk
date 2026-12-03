@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    mkdir -p /var/lib/fauxblk /etc/fauxblk
+    modprobe -q -a ublk_drv cuse 2>/dev/null || true
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+    fi
+fi
