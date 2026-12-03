@@ -44,6 +44,15 @@ sudo fauxblk run /var/lib/fauxblk/hdd0.img
 Drive state (serial number, the profile the drive was created with, wear
 counters) is kept next to the backing file in `<file>.fauxblk.json`.
 
+## Timing accuracy
+
+fauxblk slows I/O down to match the drive it's emulating, but it can't make
+anything faster than the storage under the backing file. Emulating a fast
+NVMe drive on a file that lives on a SATA SSD will top out at the SATA SSD's
+speed once the page cache fills. Put backing files on something quicker than
+the drive you're emulating, or use `--no-timing` when you just need the data
+path (e.g. to prefill a drive).
+
 ## Profiles
 
 Profiles are TOML files under `profiles/` and are compiled into the binary.
