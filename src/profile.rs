@@ -175,6 +175,60 @@ pub struct NvmePerf {
     /// volatile write cache and flushes are free.
     #[serde(default)]
     pub plp: bool,
+    /// Host memory buffer for DRAM-less drives, which caches the mapping
+    /// table for roughly 1GiB of LBA space per MiB.
+    #[serde(default = "default_hmb_mib")]
+    pub hmb_mib: u32,
+    /// Consumer drives write into an SLC cache and fall off a cliff once
+    /// it's full. Enterprise drives leave this out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slc_cache: Option<SlcCache>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal: Option<Thermal>,
+}
+
+fn default_hmb_mib() -> u32 {
+    64
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlcCache {
+    /// Cache that's always there, even with the drive full.
+    pub static_gib: f64,
+    /// Total cache when the drive is empty; shrinks linearly as it fills.
+    pub dynamic_gib: f64,
+    /// Sequential write speed once the cache is exhausted, MB/s.
+    pub post_cache_mbps: f64,
+    /// How fast the drive folds the cache back to TLC/QLC when idle, MB/s.
+    pub recovery_mbps: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Thermal {
+    pub idle_c: f64,
+    /// Temperature the drive would settle at under sustained full load.
+    pub load_c: f64,
+    /// Throttling kicks in here and releases a few degrees lower.
+    pub throttle_c: f64,
+    /// Fraction of normal throughput while throttled.
+    #[serde(default = "default_throttle_factor")]
+    pub throttle_factor: f64,
+    /// Thermal time constant, seconds.
+    #[serde(default = "default_tau")]
+    pub tau_secs: f64,
+    /// Warning and critical composite temperature thresholds.
+    pub warning_c: f64,
+    pub critical_c: f64,
+}
+
+fn default_throttle_factor() -> f64 {
+    0.5
+}
+
+fn default_tau() -> f64 {
+    30.0
 }
 
 impl Profile {
@@ -228,8 +282,27 @@ impl Profile {
                 }
             }
             DriveClass::Nvme => {
-                if self.nvme.is_none() {
-                    bail!("nvme profile needs an [nvme] section");
+                let Some(n) = &self.nvme else {
+                    bail!("nvme profile needs an [nvme] section")
+                };
+                if n.read_latency_us <= 0.0
+                    || n.write_latency_us <= 0.0
+                    || n.seq_read_mbps <= 0.0
+                    || n.seq_write_mbps <= 0.0
+                    || n.rand_read_iops == 0
+                    || n.rand_write_iops == 0
+                {
+                    bail!("nvme latency, bandwidth and IOPS figures must be positive");
+                }
+                if let Some(c) = &n.slc_cache
+                    && (c.dynamic_gib < c.static_gib || c.post_cache_mbps <= 0.0)
+                {
+                    bail!("nvme.slc_cache needs dynamic_gib >= static_gib and a post-cache speed");
+                }
+                if let Some(t) = &n.thermal
+                    && !(t.idle_c < t.throttle_c && t.throttle_factor > 0.0 && t.tau_secs > 0.0)
+                {
+                    bail!("nvme.thermal needs idle_c < throttle_c and positive factor/tau");
                 }
                 if self.hdd.is_some() || self.zoned.is_some() {
                     bail!("nvme profile can't have [hdd] or [zoned] sections");

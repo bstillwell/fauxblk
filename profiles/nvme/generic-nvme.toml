@@ -23,3 +23,16 @@ seq_write_mbps = 4200.0
 rand_read_iops = 700000
 rand_write_iops = 650000
 dram = true
+
+[nvme.slc_cache]
+static_gib = 24
+dynamic_gib = 200
+post_cache_mbps = 1500
+recovery_mbps = 400
+
+[nvme.thermal]
+idle_c = 38
+load_c = 85
+throttle_c = 80
+warning_c = 82
+critical_c = 85

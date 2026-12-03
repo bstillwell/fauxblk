@@ -72,11 +72,12 @@ impl Drive {
         let backing = Backing::open(backing_path, state.size_bytes())?;
         state.counters.power_cycles += 1;
         state.save(&sidecar)?;
-        let model: Box<dyn MediaModel> = if opts.timing {
+        let mut model: Box<dyn MediaModel> = if opts.timing {
             model::for_profile(&state.profile, state.size_bytes())
         } else {
             Box::new(model::Instantaneous)
         };
+        model.set_utilization(utilization(&backing));
         Ok(Drive {
             backing,
             sidecar,
@@ -95,7 +96,12 @@ impl Drive {
     }
 
     /// Fold elapsed power-on time into the counters and write the sidecar.
+    /// Also a convenient moment to tell the model how full the drive is.
     pub fn save(&self) -> Result<()> {
+        self.model
+            .lock()
+            .unwrap()
+            .set_utilization(utilization(&self.backing));
         let mut last = self.last_tick.lock().unwrap();
         let elapsed = last.elapsed();
         let mut st = self.state();
@@ -148,6 +154,13 @@ impl Drive {
             }
         }
         Ok(req.len)
+    }
+}
+
+fn utilization(b: &Backing) -> f64 {
+    match b.allocated_bytes() {
+        Ok(n) => n as f64 / b.size() as f64,
+        Err(_) => 0.0,
     }
 }
 
