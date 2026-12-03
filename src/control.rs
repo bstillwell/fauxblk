@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,11 @@ pub enum Request {
     Status,
     Inject { fault: Fault },
     Clear { kind: Option<String> },
+    Stop,
 }
+
+/// Called when a client asks the drive to shut down.
+pub type StopFn = Arc<dyn Fn() + Send + Sync>;
 
 pub fn run_dir() -> PathBuf {
     std::env::var_os("FAUXBLK_RUN_DIR")
@@ -51,7 +56,7 @@ pub fn resolve(drive: &str) -> Result<PathBuf> {
 
 /// Serve requests on a background thread. The socket is removed when the
 /// returned guard is dropped.
-pub fn serve(drive: Arc<Drive>, path: &Path) -> Result<SocketGuard> {
+pub fn serve(drive: Arc<Drive>, path: &Path, on_stop: StopFn) -> Result<SocketGuard> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -71,8 +76,9 @@ pub fn serve(drive: Arc<Drive>, path: &Path) -> Result<SocketGuard> {
             match conn {
                 Ok(stream) => {
                     let drive = drive.clone();
+                    let on_stop = on_stop.clone();
                     std::thread::spawn(move || {
-                        if let Err(e) = handle(&drive, stream) {
+                        if let Err(e) = handle(&drive, stream, &on_stop) {
                             log::warn!("control connection: {e:#}");
                         }
                     });
@@ -92,12 +98,17 @@ impl Drop for SocketGuard {
     }
 }
 
-fn handle(drive: &Drive, stream: UnixStream) -> Result<()> {
+fn handle(drive: &Drive, stream: UnixStream, on_stop: &StopFn) -> Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut out = stream;
     let mut line = String::new();
     while reader.read_line(&mut line)? > 0 {
+        let mut stop = false;
         let resp = match serde_json::from_str::<Request>(&line) {
+            Ok(Request::Stop) => {
+                stop = true;
+                json!({ "ok": true, "result": null })
+            }
             Ok(req) => match dispatch(drive, req) {
                 Ok(v) => json!({ "ok": true, "result": v }),
                 Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
@@ -106,6 +117,12 @@ fn handle(drive: &Drive, stream: UnixStream) -> Result<()> {
         };
         writeln!(out, "{resp}")?;
         line.clear();
+        if stop {
+            // reply first so the client isn't left hanging
+            log::info!("stop requested over the control socket");
+            on_stop();
+            break;
+        }
     }
     Ok(())
 }
@@ -123,6 +140,7 @@ fn dispatch(drive: &Drive, req: Request) -> Result<Value> {
             log::info!("cleared faults: {}", kind.as_deref().unwrap_or("all"));
             Ok(Value::Null)
         }
+        Request::Stop => unreachable!("handled by the connection loop"),
     }
 }
 
@@ -186,6 +204,7 @@ pub fn request(socket: &Path, req: &Request) -> Result<Value> {
             socket.display()
         )
     })?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut w = stream.try_clone()?;
     writeln!(w, "{}", serde_json::to_string(req)?)?;
     let mut line = String::new();
@@ -196,6 +215,19 @@ pub fn request(socket: &Path, req: &Request) -> Result<Value> {
     } else {
         bail!("{}", resp["error"].as_str().unwrap_or("unknown error"))
     }
+}
+
+/// Wait for a stopping drive to finish. Its socket is the last thing to go,
+/// after the devices are torn down and the state is saved.
+pub fn wait_gone(socket: &Path, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while socket.exists() {
+        if Instant::now() > deadline {
+            bail!("timed out waiting for {} to go away", socket.display());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -224,7 +256,14 @@ mod tests {
         );
 
         let sock = dir.path().join("d.sock");
-        let guard = serve(drive, &sock).unwrap();
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stopped.clone();
+        let guard = serve(
+            drive,
+            &sock,
+            Arc::new(move || flag.store(true, std::sync::atomic::Ordering::SeqCst)),
+        )
+        .unwrap();
         let fault: Fault =
             serde_json::from_str(r#"{"kind":"defect","defect":"pending","lba":100,"count":2}"#)
                 .unwrap();
@@ -260,8 +299,12 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(serve(drive2, &sock).is_err());
+        assert!(serve(drive2, &sock, Arc::new(|| {})).is_err());
+
+        request(&sock, &Request::Stop).unwrap();
+        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
         drop(guard);
         assert!(!sock.exists());
+        wait_gone(&sock, Duration::from_secs(1)).unwrap();
     }
 }

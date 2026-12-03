@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -69,6 +70,16 @@ enum Cmd {
     /// Clear injected faults (all of them, or one kind: defects, latency,
     /// hang, die, read-only, wear, aging)
     Clear { drive: String, kind: Option<String> },
+    /// Shut a running drive down
+    Stop {
+        drive: String,
+        /// Seconds to wait for it to finish
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+        /// Return as soon as the drive has been told to stop
+        #[arg(long)]
+        no_wait: bool,
+    },
     /// List or show drive profiles
     #[command(subcommand)]
     Profiles(ProfilesCmd),
@@ -231,6 +242,15 @@ fn main() -> Result<()> {
             control::request(&control::resolve(&drive)?, &Request::Clear { kind })?;
             Ok(())
         }
+        Cmd::Stop {
+            drive,
+            timeout,
+            no_wait,
+        } => {
+            let sock = control::resolve(&drive)?;
+            let st = control::request(&sock, &Request::Status)?;
+            stop(&sock, &st, (!no_wait).then(|| Duration::from_secs(timeout)))
+        }
         Cmd::Profiles(ProfilesCmd::List) => {
             let mut all = profile::builtin();
             all.sort_by(|a, b| (a.class as u8, &a.name).cmp(&(b.class as u8, &b.name)));
@@ -310,6 +330,26 @@ fn info(backing: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Ask a running drive to stop and optionally wait for it.
+fn stop(sock: &Path, status: &serde_json::Value, wait: Option<Duration>) -> Result<()> {
+    let name = status["name"].as_str().unwrap_or("drive");
+    control::request(sock, &Request::Stop)?;
+    match wait {
+        Some(t) => {
+            control::wait_gone(sock, t)?;
+            println!("stopped {name}");
+        }
+        None => println!("stopping {name}"),
+    }
+    if let Some(unit) = status["unit"].as_str() {
+        eprintln!(
+            "note: {name} ran as {unit}; if that's enabled it will start again \
+             at boot (`systemctl disable {unit}`)"
+        );
+    }
+    Ok(())
+}
+
 fn print_status(s: &serde_json::Value) {
     let e = &s["errors"];
     println!(
@@ -377,7 +417,6 @@ fn print_status(s: &serde_json::Value) {
 fn run(backing: &Path, id: i32, opts: DriveOptions) -> Result<()> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicI32, Ordering};
-    use std::time::Duration;
 
     use fauxblk::drive::{Attached, Drive};
     use fauxblk::linux::ublk;
@@ -386,19 +425,26 @@ fn run(backing: &Path, id: i32, opts: DriveOptions) -> Result<()> {
     let drive = Arc::new(Drive::open_with(backing, &opts)?);
     let dev_id = Arc::new(AtomicI32::new(-1));
 
+    // Signals and `fauxblk stop` both end up here. Stopping the ublk device
+    // makes ublk::run return, and the drive is closed on the way out.
+    let stop_dev = dev_id.clone();
+    let shutdown: control::StopFn = Arc::new(move || {
+        let id = stop_dev.load(Ordering::SeqCst);
+        if id >= 0 {
+            if let Err(e) = ublk::stop(id) {
+                log::error!("stopping ublk device {id}: {e:#}");
+            }
+        } else {
+            std::process::exit(1);
+        }
+    });
+
     let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM])?;
-    let sig_dev = dev_id.clone();
+    let on_signal = shutdown.clone();
     std::thread::spawn(move || {
         for sig in signals.forever() {
-            let id = sig_dev.load(Ordering::SeqCst);
             log::info!("got signal {sig}, stopping");
-            if id >= 0 {
-                if let Err(e) = ublk::stop(id) {
-                    log::error!("stopping ublk device {id}: {e:#}");
-                }
-            } else {
-                std::process::exit(1);
-            }
+            on_signal();
         }
     });
 
@@ -413,7 +459,7 @@ fn run(backing: &Path, id: i32, opts: DriveOptions) -> Result<()> {
     });
 
     let name = drive.state().name.clone();
-    let _sock = control::serve(drive.clone(), &control::socket_for(&name))?;
+    let _sock = control::serve(drive.clone(), &control::socket_for(&name), shutdown)?;
     let started_id = dev_id.clone();
     let mgmt_drive = drive.clone();
     ublk::run(drive.clone(), &ublk::UblkOptions { id }, move |id| {
