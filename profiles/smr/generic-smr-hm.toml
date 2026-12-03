@@ -1,0 +1,30 @@
+name = "generic-smr-hm"
+class = "smr-hm"
+description = "Generic 7200 rpm 14TB host-managed SMR drive"
+
+[identity]
+vendor = "FAUX"
+model = "FAUX HM-SMR 14TB"
+firmware = "FX01"
+serial_prefix = "FXZ"
+serial_len = 12
+oui = 0x0afa0b  # locally administered, not a real vendor
+
+[geometry]
+capacity = "14TB"
+logical_block_size = 4096
+physical_block_size = 4096
+
+[hdd]
+rpm = 7200
+outer_mbps = 250.0
+inner_mbps = 120.0
+track_to_track_ms = 0.8
+avg_seek_ms = 8.5
+full_stroke_ms = 17.0
+cache_mib = 512
+
+[zoned]
+zone_size = "256MiB"
+conventional_zones = 524
+max_open_zones = 128
