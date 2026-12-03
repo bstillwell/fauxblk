@@ -1,18 +1,22 @@
 //! Expose a [`Drive`] as /dev/ublkbN.
 
+use std::fs::File;
+use std::mem::ManuallyDrop;
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::FileExt;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
-use libublk::helpers::IoBuf;
-use libublk::io::{UblkDev, UblkQueue};
+use libublk::io::{UblkDev, UblkIOCtx, UblkQueue};
 use libublk::uring_async::ublk_submit_sqe_async;
 use libublk::{BufDesc, UblkError, UblkFlags, UblkUringData, sys};
 
 use crate::drive::{Drive, IoOp, IoReq};
 use crate::profile::DriveClass;
+use crate::zones::BLK_ZONE_SIZE;
 
 const IO_BUF_BYTES: u32 = 1 << 20;
 
@@ -43,12 +47,21 @@ pub fn run(
     };
     let name = drive.state().name.clone();
 
+    // Data moves with pread/pwrite on the ublk char device rather than
+    // through shared buffers. Zoned devices require that, and it keeps a
+    // single I/O path for every drive type.
+    let mut ctrl_flags = sys::UBLK_F_USER_COPY as u64;
+    if class == DriveClass::SmrHm {
+        ctrl_flags |= sys::UBLK_F_ZONED as u64;
+    }
+
     let ctrl = UblkCtrlBuilder::default()
         .name("fauxblk")
         .id(opts.id)
         .nr_queues(nr_queues)
         .depth(depth)
         .io_buf_bytes(IO_BUF_BYTES)
+        .ctrl_flags(ctrl_flags)
         .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
         .build()
         .context("creating ublk device (is ublk_drv loaded?)")?;
@@ -87,6 +100,8 @@ fn set_params(dev: &mut UblkDev, drive: &Drive) {
     let mut attrs = 0;
     let mut types = sys::UBLK_PARAM_TYPE_BASIC;
     let mut discard = sys::ublk_param_discard::default();
+    let mut zoned = sys::ublk_param_zoned::default();
+    let mut chunk_sectors = 0;
     match p.class {
         DriveClass::Hdd | DriveClass::SmrHm => {
             attrs |= sys::UBLK_ATTR_ROTATIONAL;
@@ -109,6 +124,18 @@ fn set_params(dev: &mut UblkDev, drive: &Drive) {
         }
     }
 
+    drop(st);
+    if let Some(z) = drive.zones() {
+        types |= sys::UBLK_PARAM_TYPE_ZONED;
+        chunk_sectors = (z.zone_bytes() >> 9) as u32;
+        zoned = sys::ublk_param_zoned {
+            max_open_zones: z.max_open(),
+            max_active_zones: z.max_active(),
+            max_zone_append_sectors: dev.dev_info.max_io_buf_bytes >> 9,
+            ..Default::default()
+        };
+    }
+
     dev.tgt.dev_size = size;
     dev.tgt.params = sys::ublk_params {
         types,
@@ -119,10 +146,12 @@ fn set_params(dev: &mut UblkDev, drive: &Drive) {
             io_min_shift: pbs_shift,
             io_opt_shift: pbs_shift,
             max_sectors: dev.dev_info.max_io_buf_bytes >> 9,
+            chunk_sectors,
             dev_sectors: size >> 9,
             ..Default::default()
         },
         discard,
+        zoned,
         ..Default::default()
     };
 }
@@ -158,35 +187,82 @@ fn queue_loop(qid: u16, dev: &UblkDev, drive: Arc<Drive>) {
 }
 
 async fn io_task(q: &UblkQueue<'_>, tag: u16, drive: &Drive) -> Result<(), UblkError> {
-    let mut buf = IoBuf::<u8>::new(q.dev.dev_info.max_io_buf_bytes as usize);
-    q.submit_io_prep_cmd(tag, BufDesc::Slice(buf.as_slice()), 0, Some(&buf))
+    let mut buf = vec![0u8; q.dev.dev_info.max_io_buf_bytes as usize];
+    q.submit_io_prep_cmd(tag, BufDesc::Slice(&[]), 0, None)
         .await?;
     loop {
-        let res = handle_io(q, tag, buf.as_mut_slice(), drive).await;
-        q.submit_io_commit_cmd(tag, BufDesc::Slice(buf.as_slice()), res)
-            .await?;
+        let (res, append_lba) = handle_io(q, tag, &mut buf, drive).await;
+        let desc = match append_lba {
+            Some(lba) => BufDesc::ZonedAppendLba(lba),
+            None => BufDesc::Slice(&[]),
+        };
+        q.submit_io_commit_cmd(tag, desc, res).await?;
     }
 }
 
-async fn handle_io(q: &UblkQueue<'_>, tag: u16, buf: &mut [u8], drive: &Drive) -> i32 {
+/// The ublk char device, for copying request data in and out.
+fn cdev(q: &UblkQueue<'_>) -> ManuallyDrop<File> {
+    // SAFETY: fds[0] is /dev/ublkcN, owned by the UblkDev which outlives
+    // the queue; ManuallyDrop stops us closing it.
+    ManuallyDrop::new(unsafe { File::from_raw_fd(q.dev.tgt.fds[0]) })
+}
+
+async fn handle_io(
+    q: &UblkQueue<'_>,
+    tag: u16,
+    buf: &mut [u8],
+    drive: &Drive,
+) -> (i32, Option<u64>) {
     let iod = q.get_iod(tag);
+    let offset = iod.start_sector << 9;
+    let pos = UblkIOCtx::ublk_user_copy_pos(q.get_qid(), tag, 0);
+    let cdev = cdev(q);
+
     let op = match iod.op_flags & 0xff {
         sys::UBLK_IO_OP_READ => IoOp::Read,
         sys::UBLK_IO_OP_WRITE => IoOp::Write,
         sys::UBLK_IO_OP_FLUSH => IoOp::Flush,
         sys::UBLK_IO_OP_DISCARD => IoOp::Discard,
         sys::UBLK_IO_OP_WRITE_ZEROES => IoOp::WriteZeroes,
-        _ => return -libc::EOPNOTSUPP,
+        sys::UBLK_IO_OP_ZONE_APPEND => IoOp::ZoneAppend,
+        sys::UBLK_IO_OP_ZONE_OPEN => IoOp::ZoneOpen,
+        sys::UBLK_IO_OP_ZONE_CLOSE => IoOp::ZoneClose,
+        sys::UBLK_IO_OP_ZONE_FINISH => IoOp::ZoneFinish,
+        sys::UBLK_IO_OP_ZONE_RESET => IoOp::ZoneReset,
+        sys::UBLK_IO_OP_ZONE_RESET_ALL => IoOp::ZoneResetAll,
+        sys::UBLK_IO_OP_REPORT_ZONES => {
+            // nr_sectors holds the number of zones asked for here
+            let bytes = (iod.nr_sectors as usize * BLK_ZONE_SIZE).min(buf.len());
+            drive.report_zones(offset, &mut buf[..bytes]);
+            return match cdev.write_all_at(&buf[..bytes], pos) {
+                Ok(()) => (bytes as i32, None),
+                Err(_) => (-libc::EIO, None),
+            };
+        }
+        _ => return (-libc::EOPNOTSUPP, None),
     };
     let req = IoReq {
         op,
-        offset: iod.start_sector << 9,
+        offset,
         len: iod.nr_sectors << 9,
         fua: iod.op_flags & sys::UBLK_IO_F_FUA != 0,
     };
+    let len = req.len as usize;
+    if len > buf.len() {
+        return (-libc::EINVAL, None);
+    }
+
+    if matches!(op, IoOp::Write | IoOp::ZoneAppend)
+        && cdev.read_exact_at(&mut buf[..len], pos).is_err()
+    {
+        return (-libc::EIO, None);
+    }
     let done = drive.submit(&req, buf);
+    if op == IoOp::Read && done.result > 0 && cdev.write_all_at(&buf[..len], pos).is_err() {
+        return (-libc::EIO, None);
+    }
     sleep_until(done.complete_at).await;
-    done.result
+    (done.result, done.append_offset.map(|off| off >> 9))
 }
 
 /// Park this request on the queue's io_uring until the drive model says
