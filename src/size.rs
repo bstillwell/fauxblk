@@ -81,9 +81,34 @@ impl fmt::Display for Capacity {
     }
 }
 
+impl Capacity {
+    /// Lossless string form: the largest unit that divides evenly, e.g.
+    /// `8TB`, `256MiB`, or a plain byte count.
+    pub fn exact_string(self) -> String {
+        const UNITS: &[(u64, &str)] = &[
+            (1 << 50, "PiB"),
+            (1_000_000_000_000_000, "PB"),
+            (1 << 40, "TiB"),
+            (1_000_000_000_000, "TB"),
+            (1 << 30, "GiB"),
+            (1_000_000_000, "GB"),
+            (1 << 20, "MiB"),
+            (1_000_000, "MB"),
+            (1 << 10, "KiB"),
+            (1_000, "KB"),
+        ];
+        for &(scale, name) in UNITS {
+            if self.0 >= scale && self.0.is_multiple_of(scale) {
+                return format!("{}{}", self.0 / scale, name);
+            }
+        }
+        self.0.to_string()
+    }
+}
+
 impl Serialize for Capacity {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&self.to_string())
+        s.serialize_str(&self.exact_string())
     }
 }
 
@@ -138,6 +163,21 @@ mod tests {
         for s in ["18TB", "1.92TB", "500GB"] {
             let c: Capacity = s.parse().unwrap();
             assert_eq!(c.to_string(), s);
+        }
+    }
+
+    #[test]
+    fn exact_string_is_lossless() {
+        for (bytes, want) in [
+            (8_000_000_000_000, "8TB"),
+            (1_920_000_000_000, "1920GB"),
+            (256 << 20, "256MiB"),
+            (4096, "4KiB"),
+            (12345, "12345"),
+        ] {
+            let c = Capacity(bytes);
+            assert_eq!(c.exact_string(), want);
+            assert_eq!(want.parse::<Capacity>().unwrap(), c);
         }
     }
 
