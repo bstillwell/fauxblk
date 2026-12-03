@@ -23,3 +23,8 @@ track_to_track_ms = 0.8
 avg_seek_ms = 8.5
 full_stroke_ms = 17.0
 cache_mib = 256
+
+[health]
+spare_sectors = 4096
+error_recovery_ms = 7000
+marginal_read_ms = 150

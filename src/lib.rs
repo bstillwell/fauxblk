@@ -1,5 +1,7 @@
 pub mod backing;
+pub mod control;
 pub mod drive;
+pub mod fault;
 pub mod model;
 pub mod profile;
 pub mod size;

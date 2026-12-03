@@ -56,6 +56,32 @@ pub struct Profile {
     pub zoned: Option<ZonedParams>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nvme: Option<NvmePerf>,
+    #[serde(default)]
+    pub health: Health,
+}
+
+/// How the drive copes with media errors.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Health {
+    /// Spare sectors available for reallocation.
+    pub spare_sectors: u64,
+    /// How long the drive retries an unreadable sector before giving up.
+    /// NAS and enterprise drives cap this (ERC/TLER, typically 7s); desktop
+    /// drives can keep at it much longer.
+    pub error_recovery_ms: u64,
+    /// Extra time to read a marginal sector that eventually succeeds.
+    pub marginal_read_ms: u64,
+}
+
+impl Default for Health {
+    fn default() -> Self {
+        Health {
+            spare_sectors: 4096,
+            error_recovery_ms: 7000,
+            marginal_read_ms: 150,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

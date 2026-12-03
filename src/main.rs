@@ -4,6 +4,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 use fauxblk::backing::Backing;
+use fauxblk::control::{self, Request};
+use fauxblk::fault::{Defect, Fault};
 use fauxblk::profile::{self, Profile};
 use fauxblk::size::Capacity;
 use fauxblk::state::{DriveState, sidecar_path};
@@ -46,9 +48,127 @@ enum Cmd {
         #[arg(long)]
         no_timing: bool,
     },
+    /// Inject a fault into a running drive
+    Inject {
+        /// Drive name, backing file, or control socket
+        drive: String,
+        #[command(subcommand)]
+        fault: InjectCmd,
+    },
+    /// Show a running drive's health and injected faults
+    Status {
+        drive: String,
+        /// Print the raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear injected faults (all of them, or one kind: defects, latency,
+    /// hang, die, read-only, wear, aging)
+    Clear { drive: String, kind: Option<String> },
     /// List or show drive profiles
     #[command(subcommand)]
     Profiles(ProfilesCmd),
+}
+
+#[derive(Subcommand)]
+enum InjectCmd {
+    /// Sectors that can't be read until they're rewritten
+    Pending(SectorArgs),
+    /// Sectors that read slowly but succeed
+    Marginal(SectorArgs),
+    /// Sectors that can't be read or reallocated
+    Bad(SectorArgs),
+    /// Flip bits in stored data
+    Bitrot {
+        #[command(flatten)]
+        at: SectorArgs,
+        /// Bits to flip per physical sector
+        #[arg(long, default_value_t = 1)]
+        bits: u64,
+        /// Have ECC catch it (the sector goes pending) instead of returning
+        /// bad data silently
+        #[arg(long)]
+        detected: bool,
+    },
+    /// Add latency to a fraction of requests
+    Latency {
+        #[arg(long)]
+        ms: u64,
+        #[arg(long, default_value_t = 1.0)]
+        probability: f64,
+    },
+    /// Stop completing I/O for a while
+    Hang {
+        #[arg(long)]
+        secs: u64,
+    },
+    /// Fail all I/O
+    Die,
+    /// Refuse writes
+    ReadOnly,
+    /// Set NVMe wear level
+    Wear {
+        #[arg(long)]
+        percent_used: u8,
+        #[arg(long)]
+        available_spare: Option<u8>,
+    },
+    /// Develop new bad sectors over time
+    Aging {
+        #[arg(long, default_value_t = 0.0)]
+        per_tb_read: f64,
+        #[arg(long, default_value_t = 0.0)]
+        per_hour: f64,
+    },
+}
+
+#[derive(clap::Args)]
+struct SectorArgs {
+    /// Logical block address
+    #[arg(long)]
+    lba: u64,
+    /// Number of physical sectors
+    #[arg(long, default_value_t = 1)]
+    count: u64,
+}
+
+impl InjectCmd {
+    fn into_fault(self) -> Fault {
+        let defect = |defect, a: SectorArgs| Fault::Defect {
+            defect,
+            lba: a.lba,
+            count: a.count,
+        };
+        match self {
+            InjectCmd::Pending(a) => defect(Defect::Pending, a),
+            InjectCmd::Marginal(a) => defect(Defect::Marginal, a),
+            InjectCmd::Bad(a) => defect(Defect::Bad, a),
+            InjectCmd::Bitrot { at, bits, detected } => Fault::Bitrot {
+                lba: at.lba,
+                count: at.count,
+                bits,
+                detected,
+            },
+            InjectCmd::Latency { ms, probability } => Fault::Latency { ms, probability },
+            InjectCmd::Hang { secs } => Fault::Hang { secs },
+            InjectCmd::Die => Fault::Die,
+            InjectCmd::ReadOnly => Fault::ReadOnly,
+            InjectCmd::Wear {
+                percent_used,
+                available_spare,
+            } => Fault::Wear {
+                percent_used,
+                available_spare,
+            },
+            InjectCmd::Aging {
+                per_tb_read,
+                per_hour,
+            } => Fault::Aging {
+                per_tb_read,
+                per_hour,
+            },
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -76,6 +196,29 @@ fn main() -> Result<()> {
             id,
             no_timing,
         } => run(&backing, id, !no_timing),
+        Cmd::Inject { drive, fault } => {
+            let msg = control::request(
+                &control::resolve(&drive)?,
+                &Request::Inject {
+                    fault: fault.into_fault(),
+                },
+            )?;
+            println!("{}", msg.as_str().unwrap_or_default());
+            Ok(())
+        }
+        Cmd::Status { drive, json } => {
+            let s = control::request(&control::resolve(&drive)?, &Request::Status)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            } else {
+                print_status(&s);
+            }
+            Ok(())
+        }
+        Cmd::Clear { drive, kind } => {
+            control::request(&control::resolve(&drive)?, &Request::Clear { kind })?;
+            Ok(())
+        }
         Cmd::Profiles(ProfilesCmd::List) => {
             let mut all = profile::builtin();
             all.sort_by(|a, b| (a.class as u8, &a.name).cmp(&(b.class as u8, &b.name)));
@@ -155,6 +298,69 @@ fn info(backing: &Path) -> Result<()> {
     Ok(())
 }
 
+fn print_status(s: &serde_json::Value) {
+    let e = &s["errors"];
+    println!(
+        "{} ({}, {})  serial {}",
+        s["name"].as_str().unwrap_or("?"),
+        s["model"].as_str().unwrap_or("?"),
+        s["class"].as_str().unwrap_or("?"),
+        s["serial"].as_str().unwrap_or("?")
+    );
+    println!(
+        "power on:     {}h, {} cycles",
+        s["power_on_hours"], s["power_cycles"]
+    );
+    if let Some(t) = s["temperature_c"].as_f64() {
+        println!("temperature:  {t:.0}C");
+    }
+    println!("pending:      {}", s["pending_sectors"]);
+    println!("reallocated:  {}", e["reallocated"]);
+    println!("uncorrected:  {}", e["reported_uncorrect"]);
+    println!("corrected:    {}", e["corrected"]);
+    println!("write faults: {}", e["write_faults"]);
+    let mut active = Vec::new();
+    if s["dead"] == true {
+        active.push("dead".to_string());
+    }
+    if s["read_only"] == true {
+        active.push("read-only".to_string());
+    }
+    if let Some(l) = s["latency"].as_array() {
+        active.push(format!("latency {}ms @ {}", l[0], l[1]));
+    }
+    if let Some(a) = s["aging"].as_array() {
+        active.push(format!("aging {}/TB {}/h", a[0], a[1]));
+    }
+    if let Some(w) = s["wear"].as_array() {
+        active.push(format!("wear {}%", w[0]));
+    }
+    if !active.is_empty() {
+        println!("faults:       {}", active.join(", "));
+    }
+    if let Some(defects) = s["defects"].as_array().filter(|d| !d.is_empty()) {
+        println!("defects ({} total):", s["defect_count"]);
+        for d in defects {
+            println!(
+                "  lba {:>12}  {}",
+                d["lba"],
+                d["defect"].as_str().unwrap_or("?")
+            );
+        }
+    }
+    if let Some(log) = s["error_log"].as_array().filter(|l| !l.is_empty()) {
+        println!("recent errors:");
+        for r in log {
+            println!(
+                "  lba {:>12}  {:<12} at {}h",
+                r["lba"],
+                r["kind"].as_str().unwrap_or("?"),
+                r["power_on_secs"].as_u64().unwrap_or(0) / 3600
+            );
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn run(backing: &Path, id: i32, timing: bool) -> Result<()> {
     use std::sync::Arc;
@@ -195,6 +401,7 @@ fn run(backing: &Path, id: i32, timing: bool) -> Result<()> {
     });
 
     let name = drive.state().name.clone();
+    let _sock = control::serve(drive.clone(), &control::socket_for(&name))?;
     let started_id = dev_id.clone();
     ublk::run(drive.clone(), &ublk::UblkOptions { id }, move |id| {
         started_id.store(id, Ordering::SeqCst);

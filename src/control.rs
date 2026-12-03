@@ -1,0 +1,230 @@
+//! Control socket for a running drive. One JSON request per line, one JSON
+//! response per line, so it's easy to poke at with `socat` too.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::drive::Drive;
+use crate::fault::Fault;
+use crate::state::{DriveState, sidecar_path};
+
+pub const DEFAULT_RUN_DIR: &str = "/run/fauxblk";
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "kebab-case")]
+pub enum Request {
+    Status,
+    Inject { fault: Fault },
+    Clear { kind: Option<String> },
+}
+
+pub fn run_dir() -> PathBuf {
+    std::env::var_os("FAUXBLK_RUN_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_RUN_DIR))
+}
+
+pub fn socket_for(name: &str) -> PathBuf {
+    run_dir().join(format!("{name}.sock"))
+}
+
+/// Work out the socket for a drive given its name, its backing file, or
+/// the socket path itself.
+pub fn resolve(drive: &str) -> Result<PathBuf> {
+    let p = Path::new(drive);
+    if p.extension().is_some_and(|e| e == "sock") {
+        return Ok(p.to_path_buf());
+    }
+    let side = sidecar_path(p);
+    if side.exists() {
+        let st = DriveState::load(&side)?;
+        return Ok(socket_for(&st.name));
+    }
+    Ok(socket_for(drive))
+}
+
+/// Serve requests on a background thread. The socket is removed when the
+/// returned guard is dropped.
+pub fn serve(drive: Arc<Drive>, path: &Path) -> Result<SocketGuard> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    if path.exists() {
+        if UnixStream::connect(path).is_ok() {
+            bail!(
+                "{} is in use; is this drive already running?",
+                path.display()
+            );
+        }
+        std::fs::remove_file(path)?;
+    }
+    let listener =
+        UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            match conn {
+                Ok(stream) => {
+                    let drive = drive.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = handle(&drive, stream) {
+                            log::warn!("control connection: {e:#}");
+                        }
+                    });
+                }
+                Err(e) => log::warn!("control socket accept: {e}"),
+            }
+        }
+    });
+    Ok(SocketGuard(path.to_path_buf()))
+}
+
+pub struct SocketGuard(PathBuf);
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn handle(drive: &Drive, stream: UnixStream) -> Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut out = stream;
+    let mut line = String::new();
+    while reader.read_line(&mut line)? > 0 {
+        let resp = match serde_json::from_str::<Request>(&line) {
+            Ok(req) => match dispatch(drive, req) {
+                Ok(v) => json!({ "ok": true, "result": v }),
+                Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
+            },
+            Err(e) => json!({ "ok": false, "error": format!("bad request: {e}") }),
+        };
+        writeln!(out, "{resp}")?;
+        line.clear();
+    }
+    Ok(())
+}
+
+fn dispatch(drive: &Drive, req: Request) -> Result<Value> {
+    match req {
+        Request::Status => Ok(status(drive)),
+        Request::Inject { fault } => {
+            let msg = drive.inject(&fault)?;
+            log::info!("injected fault: {msg}");
+            Ok(Value::String(msg))
+        }
+        Request::Clear { kind } => {
+            drive.clear_faults(kind.as_deref())?;
+            log::info!("cleared faults: {}", kind.as_deref().unwrap_or("all"));
+            Ok(Value::Null)
+        }
+    }
+}
+
+pub fn status(drive: &Drive) -> Value {
+    let poh = drive.power_on_secs();
+    let temp = drive.temperature_c();
+    let geom = drive.geom();
+    let st = drive.state();
+    let f = &st.faults;
+    let defects: Vec<Value> = f
+        .defects
+        .iter()
+        .take(32)
+        .map(|(&p, d)| json!({ "lba": geom.first_lba(p), "defect": d }))
+        .collect();
+    json!({
+        "name": st.name,
+        "class": st.profile.class.to_string(),
+        "profile": st.profile.name,
+        "model": st.profile.identity.model,
+        "serial": st.serial,
+        "power_on_hours": poh / 3600,
+        "power_cycles": st.counters.power_cycles,
+        "sectors_read": st.counters.sectors_read,
+        "sectors_written": st.counters.sectors_written,
+        "temperature_c": temp,
+        "pending_sectors": f.pending(),
+        "defect_count": f.defects.len(),
+        "defects": defects,
+        "errors": f.counters,
+        "error_log": f.error_log.iter().rev().take(8).collect::<Vec<_>>(),
+        "dead": f.dead,
+        "read_only": f.read_only,
+        "latency": f.latency,
+        "wear": f.wear,
+        "aging": f.aging,
+    })
+}
+
+/// Send one request to a running drive.
+pub fn request(socket: &Path, req: &Request) -> Result<Value> {
+    let stream = UnixStream::connect(socket).with_context(|| {
+        format!(
+            "connecting to {} (is the drive running, and do you have permission?)",
+            socket.display()
+        )
+    })?;
+    let mut w = stream.try_clone()?;
+    writeln!(w, "{}", serde_json::to_string(req)?)?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line)?;
+    let resp: Value = serde_json::from_str(&line).context("bad response from drive")?;
+    if resp["ok"].as_bool() == Some(true) {
+        Ok(resp["result"].clone())
+    } else {
+        bail!("{}", resp["error"].as_str().unwrap_or("unknown error"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backing::Backing;
+    use crate::drive::DriveOptions;
+    use crate::profile::Profile;
+
+    #[test]
+    fn inject_and_status_over_the_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("d.img");
+        let st = DriveState::new("d", Profile::find("generic-hdd").unwrap());
+        Backing::create(&img, st.size_bytes()).unwrap();
+        st.save(&sidecar_path(&img)).unwrap();
+        let drive = Arc::new(Drive::open_with(&img, &DriveOptions { timing: false }).unwrap());
+
+        let sock = dir.path().join("d.sock");
+        let guard = serve(drive, &sock).unwrap();
+        let fault: Fault =
+            serde_json::from_str(r#"{"kind":"defect","defect":"pending","lba":100,"count":2}"#)
+                .unwrap();
+        request(&sock, &Request::Inject { fault }).unwrap();
+        let s = request(&sock, &Request::Status).unwrap();
+        assert_eq!(s["pending_sectors"], 2);
+        assert_eq!(s["defects"][0]["lba"], 96);
+
+        let err = request(
+            &sock,
+            &Request::Clear {
+                kind: Some("nonsense".into()),
+            },
+        );
+        assert!(err.is_err());
+        request(&sock, &Request::Clear { kind: None }).unwrap();
+        assert_eq!(
+            request(&sock, &Request::Status).unwrap()["pending_sectors"],
+            0
+        );
+
+        // a second server on the same socket is refused
+        let drive2 = Arc::new(Drive::open_with(&img, &DriveOptions { timing: false }).unwrap());
+        assert!(serve(drive2, &sock).is_err());
+        drop(guard);
+        assert!(!sock.exists());
+    }
+}
