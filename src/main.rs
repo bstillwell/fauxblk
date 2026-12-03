@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand};
 
 use fauxblk::backing::Backing;
 use fauxblk::control::{self, Request};
+use fauxblk::drive::DriveOptions;
 use fauxblk::fault::{Defect, Fault};
 use fauxblk::profile::{self, Profile};
 use fauxblk::size::Capacity;
@@ -47,6 +48,9 @@ enum Cmd {
         /// Skip media timing emulation and run as fast as possible
         #[arg(long)]
         no_timing: bool,
+        /// Run self-tests this many times faster than the real drive
+        #[arg(long, default_value_t = 1.0)]
+        selftest_speedup: f64,
     },
     /// Inject a fault into a running drive
     Inject {
@@ -195,7 +199,15 @@ fn main() -> Result<()> {
             backing,
             id,
             no_timing,
-        } => run(&backing, id, !no_timing),
+            selftest_speedup,
+        } => run(
+            &backing,
+            id,
+            DriveOptions {
+                timing: !no_timing,
+                selftest_speedup,
+            },
+        ),
         Cmd::Inject { drive, fault } => {
             let msg = control::request(
                 &control::resolve(&drive)?,
@@ -362,16 +374,16 @@ fn print_status(s: &serde_json::Value) {
 }
 
 #[cfg(target_os = "linux")]
-fn run(backing: &Path, id: i32, timing: bool) -> Result<()> {
+fn run(backing: &Path, id: i32, opts: DriveOptions) -> Result<()> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicI32, Ordering};
     use std::time::Duration;
 
-    use fauxblk::drive::{Drive, DriveOptions};
+    use fauxblk::drive::Drive;
     use fauxblk::linux::ublk;
     use signal_hook::consts::{SIGINT, SIGTERM};
 
-    let drive = Arc::new(Drive::open_with(backing, &DriveOptions { timing })?);
+    let drive = Arc::new(Drive::open_with(backing, &opts)?);
     let dev_id = Arc::new(AtomicI32::new(-1));
 
     let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM])?;
@@ -417,6 +429,6 @@ fn run(backing: &Path, id: i32, timing: bool) -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run(_backing: &Path, _id: i32, _timing: bool) -> Result<()> {
+fn run(_backing: &Path, _id: i32, _opts: DriveOptions) -> Result<()> {
     bail!("running drives needs Linux with ublk")
 }

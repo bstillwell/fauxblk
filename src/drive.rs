@@ -12,6 +12,8 @@ use rand::Rng;
 use crate::backing::Backing;
 use crate::fault::{Defect, Fault, Geom, Verdict};
 use crate::model::{self, MediaModel};
+use crate::proto::ata::{self, Action};
+use crate::selftest::{self, Running, TestKind};
 use crate::state::{DriveState, sidecar_path};
 use crate::zones::ZoneTable;
 
@@ -60,6 +62,8 @@ pub struct Drive {
     zones: Option<Mutex<ZoneTable>>,
     /// Faults that don't survive a restart.
     hang_until: Mutex<Option<Instant>>,
+    selftest: Mutex<Option<Running>>,
+    selftest_speedup: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -67,11 +71,16 @@ pub struct DriveOptions {
     /// Emulate media timing. Off completes everything as fast as the
     /// backing file allows, which is handy for filling a drive.
     pub timing: bool,
+    /// Run self-tests this many times faster than the real drive would.
+    pub selftest_speedup: f64,
 }
 
 impl Default for DriveOptions {
     fn default() -> Self {
-        DriveOptions { timing: true }
+        DriveOptions {
+            timing: true,
+            selftest_speedup: 1.0,
+        }
     }
 }
 
@@ -107,6 +116,8 @@ impl Drive {
             model: Mutex::new(model),
             zones,
             hang_until: Mutex::new(None),
+            selftest: Mutex::new(None),
+            selftest_speedup: opts.selftest_speedup.max(1e-3),
         })
     }
 
@@ -153,6 +164,7 @@ impl Drive {
             .lock()
             .unwrap()
             .set_utilization(utilization(&self.backing));
+        self.poll_selftest();
         let snap = self.zones().map(|z| z.snapshot());
         let mut last = self.last_tick.lock().unwrap();
         let elapsed = last.elapsed();
@@ -204,6 +216,132 @@ impl Drive {
                 complete_at: finish(now),
                 append_offset: None,
             },
+        }
+    }
+
+    /// How long a self-test takes on the real drive, in minutes.
+    pub fn selftest_minutes(&self, kind: TestKind) -> u16 {
+        let st = self.state();
+        let p = &st.profile;
+        match kind {
+            TestKind::Short => {
+                if p.class.is_rotational() {
+                    2
+                } else {
+                    1
+                }
+            }
+            TestKind::Extended => {
+                let mbps = match (&p.hdd, &p.nvme) {
+                    (Some(h), _) => (h.outer_mbps + h.inner_mbps) / 2.0,
+                    (_, Some(n)) => n.seq_read_mbps / 4.0,
+                    _ => 100.0,
+                };
+                let mins = st.size_bytes() as f64 / (mbps * 1e6) / 60.0;
+                (mins.ceil() as u64).clamp(1, u16::MAX as u64) as u16
+            }
+        }
+    }
+
+    pub fn start_selftest(&self, kind: TestKind) -> bool {
+        let mut cur = self.selftest.lock().unwrap();
+        if cur.is_some() {
+            return false;
+        }
+        let real = Duration::from_secs(self.selftest_minutes(kind) as u64 * 60);
+        let scaled = real.div_f64(self.selftest_speedup);
+        log::info!("starting {kind:?} self-test, {:.0?}", scaled);
+        *cur = Some(Running::new(kind, scaled, Instant::now()));
+        true
+    }
+
+    pub fn abort_selftest(&self) {
+        let poh = (self.power_on_secs() / 3600) as u32;
+        if let Some(r) = self.selftest.lock().unwrap().take() {
+            let rec = r.aborted(Instant::now(), poh);
+            selftest::push_record(&mut self.state().selftests, rec);
+        }
+    }
+
+    /// Move a running self-test along, logging it if it has finished.
+    /// Returns the current test and its progress, if one is running.
+    pub fn poll_selftest(&self) -> Option<(TestKind, u8)> {
+        let now = Instant::now();
+        let geom = self.geom();
+        let poh = (self.power_on_secs() / 3600) as u32;
+        let mut cur = self.selftest.lock().unwrap();
+        let r = cur.as_ref()?;
+        let done = {
+            let st = self.state();
+            r.poll(now, &st.faults, &geom, poh)
+        };
+        match done {
+            Some(rec) => {
+                log::info!(
+                    "{:?} self-test finished with status {:#x}",
+                    rec.kind,
+                    rec.status
+                );
+                selftest::push_record(&mut self.state().selftests, rec);
+                *cur = None;
+                None
+            }
+            None => Some((r.kind, r.remaining_tenths(now))),
+        }
+    }
+
+    /// The SMART self-test execution status byte.
+    pub fn selftest_status(&self) -> u8 {
+        if let Some((_, remaining)) = self.poll_selftest() {
+            return (selftest::STATUS_IN_PROGRESS << 4) | remaining;
+        }
+        match self.state().selftests.back() {
+            Some(r) => (r.status << 4) | r.remaining_tenths,
+            None => 0,
+        }
+    }
+
+    /// Snapshot of what SMART reports.
+    pub fn ata_health(&self) -> ata::Health {
+        let selftest_status = self.selftest_status();
+        let short = self.selftest_minutes(TestKind::Short);
+        let extended = self.selftest_minutes(TestKind::Extended);
+        let poh = self.power_on_secs();
+        let temp = self.temperature_c().unwrap_or(38.0);
+        let st = self.state();
+        let f = &st.faults;
+        ata::Health {
+            power_on_secs: poh,
+            power_cycles: st.counters.power_cycles,
+            temperature_c: temp.round().clamp(0.0, 255.0) as u8,
+            reallocated: f.counters.reallocated,
+            reallocation_events: f.counters.reallocation_events,
+            pending: f.pending(),
+            reported_uncorrect: f.counters.reported_uncorrect,
+            corrected: f.counters.corrected,
+            sectors_read: st.counters.sectors_read,
+            sectors_written: st.counters.sectors_written,
+            spare_sectors: st.profile.health.spare_sectors,
+            smart_enabled: st.smart_enabled,
+            write_cache: st.profile.hdd.as_ref().is_none_or(|h| h.write_cache),
+            errors: f.error_log.iter().cloned().collect(),
+            total_errors: f.counters.logged,
+            selftests: st.selftests.iter().cloned().collect(),
+            selftest_status,
+            short_test_minutes: short,
+            extended_test_minutes: extended,
+        }
+    }
+
+    /// Carry out what a management command asked for.
+    pub fn apply(&self, action: Action) {
+        match action {
+            Action::None => {}
+            Action::StartSelfTest(kind) => {
+                self.start_selftest(kind);
+            }
+            Action::AbortSelfTest => self.abort_selftest(),
+            Action::SetSmart(on) => self.state().smart_enabled = on,
         }
     }
 
@@ -480,7 +618,14 @@ mod zoned_tests {
         let st = DriveState::new("smr", p);
         Backing::create(&path, st.size_bytes()).unwrap();
         st.save(&sidecar_path(&path)).unwrap();
-        Drive::open_with(&path, &DriveOptions { timing: false }).unwrap()
+        Drive::open_with(
+            &path,
+            &DriveOptions {
+                timing: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
     }
 
     fn req(op: IoOp, offset: u64, len: u32) -> IoReq {
@@ -535,8 +680,14 @@ mod zoned_tests {
             d.submit(&req(IoOp::Write, 3 * zb, 4096), &mut buf);
             d.save().unwrap();
         }
-        let d =
-            Drive::open_with(&dir.path().join("smr.img"), &DriveOptions { timing: false }).unwrap();
+        let d = Drive::open_with(
+            &dir.path().join("smr.img"),
+            &DriveOptions {
+                timing: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let mut buf = vec![1u8; 4096];
         assert_eq!(
             d.submit(&req(IoOp::Write, 3 * zb, 4096), &mut buf).result,
@@ -583,7 +734,14 @@ mod fault_tests {
         let st = DriveState::new("d", Profile::find("generic-hdd").unwrap());
         Backing::create(&path, st.size_bytes()).unwrap();
         st.save(&sidecar_path(&path)).unwrap();
-        Drive::open_with(&path, &DriveOptions { timing: false }).unwrap()
+        Drive::open_with(
+            &path,
+            &DriveOptions {
+                timing: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
     }
 
     fn req(op: IoOp, lba: u64, len: u32) -> IoReq {
@@ -692,5 +850,41 @@ mod fault_tests {
             })
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod selftest_tests {
+    use super::*;
+    use crate::fault::Defect;
+    use crate::profile::Profile;
+
+    #[test]
+    fn extended_selftest_finds_pending_sector() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.img");
+        let st = DriveState::new("d", Profile::find("generic-hdd").unwrap());
+        Backing::create(&path, st.size_bytes()).unwrap();
+        st.save(&sidecar_path(&path)).unwrap();
+        let d = Drive::open_with(
+            &path,
+            &DriveOptions {
+                timing: false,
+                selftest_speedup: 1e9,
+            },
+        )
+        .unwrap();
+        d.inject(&Fault::Defect {
+            defect: Defect::Pending,
+            lba: 5000,
+            count: 1,
+        })
+        .unwrap();
+        d.apply(Action::StartSelfTest(TestKind::Extended));
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(d.selftest_status() >> 4, selftest::STATUS_READ_FAILURE);
+        let h = d.ata_health();
+        assert_eq!(h.selftests[0].failing_lba, Some(5000));
+        assert!(h.extended_test_minutes > 600);
     }
 }
