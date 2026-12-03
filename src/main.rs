@@ -36,6 +36,13 @@ enum Cmd {
     },
     /// Show what's known about a drive
     Info { backing: PathBuf },
+    /// Bring a drive up as a ublk block device and serve it until killed
+    Run {
+        backing: PathBuf,
+        /// ublk device id to request; the kernel picks one by default
+        #[arg(long, default_value_t = -1, allow_hyphen_values = true)]
+        id: i32,
+    },
     /// List or show drive profiles
     #[command(subcommand)]
     Profiles(ProfilesCmd),
@@ -61,6 +68,7 @@ fn main() -> Result<()> {
             name,
         } => create(&backing, &profile, capacity, &overrides, name),
         Cmd::Info { backing } => info(&backing),
+        Cmd::Run { backing, id } => run(&backing, id),
         Cmd::Profiles(ProfilesCmd::List) => {
             let mut all = profile::builtin();
             all.sort_by(|a, b| (a.class as u8, &a.name).cmp(&(b.class as u8, &b.name)));
@@ -139,4 +147,58 @@ fn info(backing: &Path) -> Result<()> {
     );
     println!("allocated: {}", Capacity(b.allocated_bytes()?));
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run(backing: &Path, id: i32) -> Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::time::Duration;
+
+    use fauxblk::drive::Drive;
+    use fauxblk::linux::ublk;
+    use signal_hook::consts::{SIGINT, SIGTERM};
+
+    let drive = Arc::new(Drive::open(backing)?);
+    let dev_id = Arc::new(AtomicI32::new(-1));
+
+    let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM])?;
+    let sig_dev = dev_id.clone();
+    std::thread::spawn(move || {
+        for sig in signals.forever() {
+            let id = sig_dev.load(Ordering::SeqCst);
+            log::info!("got signal {sig}, stopping");
+            if id >= 0 {
+                if let Err(e) = ublk::stop(id) {
+                    log::error!("stopping ublk device {id}: {e:#}");
+                }
+            } else {
+                std::process::exit(1);
+            }
+        }
+    });
+
+    let saver = drive.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+            if let Err(e) = saver.save() {
+                log::warn!("saving drive state: {e:#}");
+            }
+        }
+    });
+
+    let name = drive.state().name.clone();
+    let started_id = dev_id.clone();
+    ublk::run(drive.clone(), &ublk::UblkOptions { id }, move |id| {
+        started_id.store(id, Ordering::SeqCst);
+        log::info!("{name} is up as /dev/ublkb{id}");
+    })?;
+    drive.save()?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run(_backing: &Path, _id: i32) -> Result<()> {
+    bail!("running drives needs Linux with ublk")
 }
