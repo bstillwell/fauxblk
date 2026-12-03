@@ -207,6 +207,8 @@ impl MediaModel for NvmeModel {
             IoOp::Flush if self.plp => now + Duration::from_micros(5),
             IoOp::Flush => now.max(self.write_free) + secs(self.write_lat),
             IoOp::Discard | IoOp::WriteZeroes => now + Duration::from_micros(40),
+            // No zoned NVMe profiles; the drive rejects these before here.
+            _ => now,
         }
     }
 
