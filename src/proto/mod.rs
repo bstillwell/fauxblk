@@ -4,7 +4,9 @@
 use crate::profile::DriveClass;
 use crate::state::DriveState;
 
+pub mod ata;
 pub mod nvme_admin;
+pub mod sat;
 pub mod scsi;
 
 /// Everything the protocol code needs to know about a drive's identity.
