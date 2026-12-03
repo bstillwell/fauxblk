@@ -1,0 +1,33 @@
+# Rates and cache from the datasheet; seek times and inner rate are estimates.
+name = "seagate-exos-x18"
+class = "hdd"
+description = "Seagate Exos X18 18TB enterprise 7200 rpm"
+
+[identity]
+vendor = "Seagate"
+model = "ST18000NM000J-2TV103"
+family = "Seagate Exos X18"
+firmware = "SN02"
+serial_prefix = "ZR5"
+serial_len = 8
+oui = 0x000c50
+
+[geometry]
+capacity = "18TB"
+sectors = 35156656128
+logical_block_size = 512
+physical_block_size = 4096
+
+[hdd]
+rpm = 7200
+outer_mbps = 270.0
+inner_mbps = 130.0
+track_to_track_ms = 1.0
+avg_seek_ms = 8.0
+full_stroke_ms = 16.0
+cache_mib = 256
+
+[health]
+spare_sectors = 8192
+error_recovery_ms = 7000
+marginal_read_ms = 150

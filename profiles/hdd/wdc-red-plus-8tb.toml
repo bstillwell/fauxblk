@@ -1,0 +1,32 @@
+# Outer rate and cache from the datasheet; the rest are estimates.
+name = "wdc-red-plus-8tb"
+class = "hdd"
+description = "WD Red Plus 8TB NAS 5640 rpm (CMR)"
+
+[identity]
+vendor = "Western Digital"
+model = "WDC WD80EFZZ-68BTXN0"
+family = "Western Digital Red (CMR)"
+firmware = "81.00A81"
+serial_prefix = "WD-CA"
+serial_len = 13
+oui = 0x0014ee
+
+[geometry]
+capacity = "8TB"
+logical_block_size = 512
+physical_block_size = 4096
+
+[hdd]
+rpm = 5640
+outer_mbps = 185.0
+inner_mbps = 90.0
+track_to_track_ms = 1.0
+avg_seek_ms = 10.5
+full_stroke_ms = 20.0
+cache_mib = 128
+
+[health]
+spare_sectors = 4096
+error_recovery_ms = 7000
+marginal_read_ms = 200
