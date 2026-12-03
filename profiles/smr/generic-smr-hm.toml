@@ -28,3 +28,8 @@ cache_mib = 512
 zone_size = "256MiB"
 conventional_zones = 524
 max_open_zones = 128
+
+[health]
+spare_sectors = 4096
+error_recovery_ms = 7000
+marginal_read_ms = 150

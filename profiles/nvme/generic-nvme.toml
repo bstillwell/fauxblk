@@ -36,3 +36,8 @@ load_c = 85
 throttle_c = 80
 warning_c = 82
 critical_c = 85
+
+[health]
+spare_sectors = 65536
+error_recovery_ms = 250
+marginal_read_ms = 2
