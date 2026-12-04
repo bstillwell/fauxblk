@@ -445,6 +445,7 @@ macro_rules! builtin_profiles {
 builtin_profiles! {
     "hdd/generic-hdd.toml",
     "hdd/seagate-barracuda-2tb.toml",
+    "hdd/seagate-exos-m-32tb.toml",
     "hdd/seagate-exos-x18.toml",
     "hdd/seagate-ironwolf-8tb.toml",
     "hdd/toshiba-mg09.toml",
