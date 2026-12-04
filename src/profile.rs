@@ -445,6 +445,7 @@ macro_rules! builtin_profiles {
 builtin_profiles! {
     "hdd/generic-hdd.toml",
     "hdd/seagate-barracuda-2tb.toml",
+    "hdd/seagate-exos-m-32tb.toml",
     "hdd/seagate-exos-x18.toml",
     "hdd/seagate-ironwolf-8tb.toml",
     "hdd/toshiba-mg09.toml",
@@ -454,6 +455,7 @@ builtin_profiles! {
     "smr/generic-smr-hm.toml",
     "smr/seagate-exos-x20z.toml",
     "smr/wdc-ultrastar-hc650.toml",
+    "smr/wdc-ultrastar-hc6100.toml",
     "nvme/generic-nvme.toml",
     "nvme/crucial-p3.toml",
     "nvme/micron-7450-pro.toml",
