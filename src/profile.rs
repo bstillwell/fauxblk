@@ -455,6 +455,7 @@ builtin_profiles! {
     "smr/generic-smr-hm.toml",
     "smr/seagate-exos-x20z.toml",
     "smr/wdc-ultrastar-hc650.toml",
+    "smr/wdc-ultrastar-hc6100.toml",
     "nvme/generic-nvme.toml",
     "nvme/crucial-p3.toml",
     "nvme/micron-7450-pro.toml",

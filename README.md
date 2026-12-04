@@ -169,7 +169,7 @@ use your own.
 |---|---|
 | HDD (CMR) | Seagate Exos M 32TB, Seagate Exos X18, WD Ultrastar HC550, Toshiba MG09, Seagate IronWolf 8TB, WD Red Plus 8TB |
 | HDD (DM-SMR) | Seagate BarraCuda 2TB, WD Red 4TB EFAX |
-| HM-SMR | WD Ultrastar HC650, Seagate Exos X20z |
+| HM-SMR | WD Ultrastar HC650, WD Ultrastar HC6100, Seagate Exos X20z |
 | NVMe consumer | Samsung 990 PRO, WD Black SN770, Crucial P3 |
 | NVMe enterprise | Micron 7450 PRO, Samsung PM9A3, Solidigm D7-P5520 |
 
