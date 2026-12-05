@@ -10,9 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use io_uring::EnterFlags;
+use io_uring::types::{SubmitArgs, Timespec};
 use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
 use libublk::io::{UblkDev, UblkIOCtx, UblkQueue};
-use libublk::uring_async::ublk_submit_sqe_async;
+use libublk::uring_async::{
+    ublk_reap_io_events_with_update_queue, ublk_submit_sqe_async, ublk_wake_task,
+};
 use libublk::{BufDesc, UblkError, UblkFlags, UblkUringData, sys};
 
 use crate::drive::{Drive, IoOp, IoReq};
@@ -188,10 +192,48 @@ fn queue_loop(qid: u16, dev: &UblkDev, drive: Arc<Drive>) {
     smol::block_on(exe_rc.run(async move {
         let run_ops = || while exe.try_tick() {};
         let done = || tasks.iter().all(|t| t.is_finished());
-        if let Err(e) = libublk::wait_and_handle_io_events(&q, Some(20), run_ops, done).await {
+        if let Err(e) = event_loop(&q, run_ops, done).await {
             log::error!("queue {qid} event loop: {e}");
         }
     }));
+}
+
+/// libublk's `wait_and_handle_io_events`, except the wait isn't counted as
+/// iowait. Every tag keeps a fetch command in flight, so an idle queue
+/// thread parked in io_uring_enter would otherwise show up as a task
+/// blocked on I/O forever: one per queue in iowait, vmstat's `b` column and
+/// /proc/pressure/io. IORING_ENTER_NO_IOWAIT (Linux 6.15) turns that off.
+async fn event_loop(
+    q: &UblkQueue<'_>,
+    run_ops: impl Fn(),
+    done: impl Fn() -> bool,
+) -> Result<(), UblkError> {
+    let flags = if libublk::with_task_io_ring(|r| r.params().is_feature_no_iowait()) {
+        EnterFlags::NO_IOWAIT
+    } else {
+        EnterFlags::empty()
+    };
+    let idle = Timespec::new().sec(20);
+    let poll = || async {
+        let stopping = q.is_stopping();
+        let res = libublk::with_task_io_ring_mut(|r| {
+            let args = SubmitArgs::new().timespec(&idle);
+            r.submitter()
+                .submit_with_args_and_flags(usize::from(!stopping), &args, flags)
+        });
+        match res {
+            _ if stopping => Err(UblkError::QueueIsDown),
+            Err(e) if e.raw_os_error() == Some(libc::ETIME) => Ok(true),
+            Err(e) => Err(UblkError::IOError(e)),
+            Ok(_) => Ok(false),
+        }
+    };
+    let reap = |timed_out| {
+        ublk_reap_io_events_with_update_queue(q, timed_out, None, |cqe| {
+            ublk_wake_task(cqe.user_data(), cqe)
+        })
+    };
+    libublk::run_uring_tasks(poll, reap, run_ops, done).await
 }
 
 async fn io_task(q: &UblkQueue<'_>, tag: u16, drive: &Drive) -> Result<(), UblkError> {
