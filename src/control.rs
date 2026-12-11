@@ -437,7 +437,12 @@ mod tests {
         assert!(locate("other", dir.path(), dir.path()).is_err());
 
         request(&sock, &Request::Stop).unwrap();
-        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
+        // The server replies before it calls on_stop, so give it a moment.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "on_stop never ran");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         drop(guard);
         assert!(!sock.exists());
         wait_gone(&sock, Duration::from_secs(1)).unwrap();
