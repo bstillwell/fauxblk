@@ -547,7 +547,11 @@ impl Drive {
     fn do_io(&self, req: &IoReq, buf: &mut [u8]) -> Result<u64, i32> {
         let len = req.len as usize;
         let lbs = self.state().profile.geometry.logical_block_size as u64;
-        if !req.offset.is_multiple_of(lbs) || !(req.len as u64).is_multiple_of(lbs) {
+        // A flush has no range; the kernel sends it with sector -1, which
+        // only looks aligned on 512-byte drives.
+        if req.op != IoOp::Flush
+            && (!req.offset.is_multiple_of(lbs) || !(req.len as u64).is_multiple_of(lbs))
+        {
             return Err(libc::EINVAL);
         }
         let mut at = req.offset;
@@ -675,6 +679,20 @@ mod tests {
             ..bad
         };
         assert!(d.submit(&past, &mut buf).result < 0);
+    }
+
+    #[test]
+    fn flush_ignores_offset_on_4kn() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = make_drive(dir.path(), "generic-smr-hm"); // 4Kn
+        // What ublk hands us for a flush: sector (u64)-1, shifted to bytes.
+        let flush = IoReq {
+            op: IoOp::Flush,
+            offset: u64::MAX << 9,
+            len: 0,
+            fua: false,
+        };
+        assert_eq!(d.submit(&flush, &mut []).result, 0);
     }
 
     #[test]
