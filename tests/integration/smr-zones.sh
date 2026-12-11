@@ -24,6 +24,10 @@ if dd if=/dev/zero of="$DEV" bs=1M count=1 seek=$((first_seq / 2048)) oflag=dire
 fi
 echo "rewrite behind the write pointer rejected, as it should be"
 
+# HM-SMR profiles are 4Kn, which once made every flush fail
+python3 -c 'import os,sys; fd=os.open(sys.argv[1], os.O_RDWR); os.fdatasync(fd)' "$DEV"
+echo "flush ok"
+
 blkzone finish -o $((first_seq + zsec)) -c "$zsec" "$DEV"
 blkzone report -o $((first_seq + zsec)) -c 1 "$DEV"
 
