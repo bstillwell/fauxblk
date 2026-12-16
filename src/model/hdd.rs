@@ -10,6 +10,9 @@
 //! average and full-stroke times, rotational latency from where the platter
 //! actually is, a read-ahead buffer that lets sequential reads stream at
 //! media speed, a write-back cache, and a crude NCQ benefit at queue depth.
+//! The write-back cache destages while the head has nothing else to do, so
+//! a read waits for at most the destage write in progress, not the whole
+//! cache.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -39,16 +42,32 @@ pub struct HddModel {
     readahead: u64,
     epoch: Instant,
 
-    /// When the actuator finishes everything it has been given.
+    /// When the actuator finishes the media work it has started. Dirty
+    /// data still waiting in `backlog` comes after this.
     media_free: Instant,
     /// Stroke position (0 = outer, 1 = inner) after the last media op.
     head_x: f64,
     prefetch: Option<Prefetch>,
-    /// Dirty data in the write cache: when each chunk reaches the platter.
-    dirty: VecDeque<(Instant, u64)>,
+    /// Dirty data in the write cache, oldest first: when it was acked, and
+    /// where it goes.
+    backlog: VecDeque<Dirty>,
     dirty_bytes: u64,
     inflight: Inflight,
 }
+
+#[derive(Clone, Copy)]
+struct Dirty {
+    since: Instant,
+    offset: u64,
+    len: u64,
+    /// Queue depth when it was written, for the NCQ benefit.
+    qd: usize,
+}
+
+/// Once it moves the head to destage, the drive keeps writing dirty data
+/// that follows on contiguously, up to this much, before it looks at other
+/// commands again.
+const DESTAGE_RUN_BYTES: u64 = 4 << 20;
 
 /// Read-ahead state: after a read the drive keeps streaming data into its
 /// buffer from `anchor` onwards until something else needs the head.
@@ -98,7 +117,7 @@ impl HddModel {
             media_free: epoch,
             head_x: 0.0,
             prefetch: None,
-            dirty: VecDeque::new(),
+            backlog: VecDeque::new(),
             dirty_bytes: 0,
             inflight: Inflight::default(),
         }
@@ -157,18 +176,19 @@ impl HddModel {
         1.0 / (1.0 + 0.4 * (qd as f64).log2())
     }
 
-    /// Schedule a media access and return when it finishes.
-    fn media_access(
-        &mut self,
+    /// When a media access that may start at `start`, with the head at
+    /// `from_x`, finishes.
+    fn access_done(
+        &self,
+        from_x: f64,
+        start: Instant,
         offset: u64,
         len: u64,
         write: bool,
-        ready: Instant,
         qd: usize,
     ) -> Instant {
-        let start = ready.max(self.media_free);
         let to_x = self.stroke(offset);
-        let seek = self.seek_time(self.head_x, to_x);
+        let seek = self.seek_time(from_x, to_x);
         let settle = if write && seek > 0.0 {
             WRITE_SETTLE
         } else {
@@ -181,24 +201,86 @@ impl HddModel {
         } else {
             seek + settle + rot
         };
-        let done = start + secs(positioning + self.transfer_time(offset, len));
+        start + secs(positioning + self.transfer_time(offset, len))
+    }
+
+    /// Schedule a media access and return when it finishes.
+    fn media_access(
+        &mut self,
+        offset: u64,
+        len: u64,
+        write: bool,
+        ready: Instant,
+        qd: usize,
+    ) -> Instant {
+        let start = ready.max(self.media_free);
+        let done = self.access_done(self.head_x, start, offset, len, write, qd);
         self.media_free = done;
         self.head_x = self.stroke(offset + len);
         done
     }
 
+    /// Destage the dirty data the head gets to before `now`: whatever it
+    /// can start while idle. A destage that starts runs to the end, and on
+    /// through contiguous dirty data already in the cache.
+    fn destage_until(&mut self, now: Instant) {
+        let mut run: Option<(u64, u64)> = None; // (next offset, bytes so far)
+        while let Some(&d) = self.backlog.front() {
+            let start = d.since.max(self.media_free);
+            let follows = run.is_some_and(|(next, bytes)| {
+                d.offset == next && d.since <= self.media_free && bytes < DESTAGE_RUN_BYTES
+            });
+            if start >= now && !follows {
+                break;
+            }
+            run = Some(match run {
+                Some((_, bytes)) if follows => (d.offset + d.len, bytes + d.len),
+                _ => (d.offset + d.len, d.len),
+            });
+            self.media_access(d.offset, d.len, true, start, d.qd);
+            self.prefetch = None;
+            self.backlog.pop_front();
+            self.dirty_bytes -= d.len;
+        }
+    }
+
+    /// When the dirty data in the cache would reach the platter if nothing
+    /// else needed the head: `(done, bytes)` for each chunk, oldest first.
+    fn destage_plan(&self) -> impl Iterator<Item = (Instant, u64)> + '_ {
+        let mut t = self.media_free;
+        let mut x = self.head_x;
+        self.backlog.iter().map(move |d| {
+            t = self.access_done(x, d.since.max(t), d.offset, d.len, true, d.qd);
+            x = self.stroke(d.offset + d.len);
+            (t, d.len)
+        })
+    }
+
+    /// Write everything in the cache to the platter.
+    fn destage_all(&mut self) {
+        while let Some(d) = self.backlog.pop_front() {
+            self.media_access(d.offset, d.len, true, d.since, d.qd);
+        }
+        self.dirty_bytes = 0;
+        self.prefetch = None;
+    }
+
     /// Keep the actuator busy for `extra` beyond whatever it's doing.
     pub fn occupy(&mut self, now: Instant, extra: Duration) {
+        self.destage_until(now);
         self.media_free = self.media_free.max(now) + extra;
         self.prefetch = None;
     }
 
-    /// When the actuator runs out of queued work.
+    /// When the actuator runs out of queued work, destaging included.
     pub fn media_free(&self) -> Instant {
-        self.media_free
+        self.destage_plan()
+            .last()
+            .map_or(self.media_free, |(t, _)| t)
     }
 
     fn read(&mut self, req: &IoReq, now: Instant, qd: usize) -> Instant {
+        self.destage_until(now);
         let off = req.offset;
         let len = req.len as u64;
         let end = off + len;
@@ -246,28 +328,21 @@ impl HddModel {
         let len = req.len as u64;
         let host_xfer = secs(len as f64 / IFACE_BYTES_PER_SEC + CMD_OVERHEAD);
         let in_cache = now + host_xfer;
+        self.destage_until(now);
         // Anything else needing the head kills read-ahead.
         self.prefetch = None;
-        let media_done = self.media_access(req.offset, len, true, in_cache, qd);
 
         if !self.write_cache || req.fua {
+            let media_done = self.media_access(req.offset, len, true, in_cache, qd);
             return media_done + secs(CMD_OVERHEAD);
         }
 
         // Write-back: ack once the data is in the buffer, provided there is
         // room. If not, wait for enough to drain to the platter.
-        // Media work is serialised, so chunks reach the platter in order.
-        while let Some(&(t, b)) = self.dirty.front()
-            && t <= now
-        {
-            self.dirty.pop_front();
-            self.dirty_bytes -= b;
-        }
-        let used = self.dirty_bytes;
         let mut ack = in_cache;
-        if used + len > self.cache_bytes {
-            let mut need = used + len - self.cache_bytes;
-            for &(t, b) in &self.dirty {
+        if self.dirty_bytes + len > self.cache_bytes {
+            let mut need = self.dirty_bytes + len - self.cache_bytes;
+            for (t, b) in self.destage_plan() {
                 ack = ack.max(t);
                 if b >= need {
                     break;
@@ -275,7 +350,12 @@ impl HddModel {
                 need -= b;
             }
         }
-        self.dirty.push_back((media_done, len));
+        self.backlog.push_back(Dirty {
+            since: in_cache,
+            offset: req.offset,
+            len,
+            qd,
+        });
         self.dirty_bytes += len;
         ack
     }
@@ -288,10 +368,9 @@ impl MediaModel for HddModel {
             IoOp::Read => self.read(req, now, qd),
             IoOp::Write => self.write(req, now, qd),
             IoOp::Flush => {
-                let d = now.max(self.media_free) + secs(CMD_OVERHEAD);
-                self.dirty.clear();
-                self.dirty_bytes = 0;
-                d
+                self.destage_until(now);
+                self.destage_all();
+                now.max(self.media_free) + secs(CMD_OVERHEAD)
             }
             // Zone appends arrive here already turned into writes.
             IoOp::ZoneAppend => self.write(req, now, qd),
@@ -463,6 +542,30 @@ mod tests {
 
         let flushed = m.submit(&req(IoOp::Flush, 0, 0), t);
         assert!(flushed > t);
+    }
+
+    #[test]
+    fn reads_go_ahead_of_write_back_destage() {
+        let (mut m, h, size, t0) = model();
+        // Sequential 1MiB writes at media rate, acked from the cache, until
+        // it holds most of its size in dirty data.
+        let mut t = t0;
+        let n = (h.cache_mib * 3 / 4) as u64;
+        for i in 0..n {
+            t = m.submit(&req(IoOp::Write, i * MIB as u64, MIB), t);
+        }
+        // A random read waits for the destage write in progress, a seek and
+        // some rotation, not for the whole cache to drain.
+        let r = m.submit(&req(IoOp::Read, size / 2, 4096), t);
+        assert!(r - t < Duration::from_millis(60), "read took {:?}", r - t);
+        // A flush still waits for everything.
+        let f = m.submit(&req(IoOp::Flush, 0, 0), r);
+        let drain = n as f64 * MIB as f64 / (h.outer_mbps * 1e6);
+        assert!(
+            (f - t).as_secs_f64() > drain * 0.5,
+            "flush after {:?}, expected ~{drain}s",
+            f - t
+        );
     }
 
     #[test]
