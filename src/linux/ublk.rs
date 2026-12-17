@@ -4,20 +4,14 @@ use std::fs::File;
 use std::mem::ManuallyDrop;
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::FileExt;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use io_uring::EnterFlags;
-use io_uring::types::{SubmitArgs, Timespec};
 use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
 use libublk::io::{UblkDev, UblkIOCtx, UblkQueue};
-use libublk::uring_async::{
-    ublk_reap_io_events_with_update_queue, ublk_submit_sqe_async, ublk_wake_task,
-};
-use libublk::{BufDesc, UblkError, UblkFlags, UblkUringData, sys};
+use libublk::{BufDesc, UblkError, UblkFlags, UblkRuntime, ops, sys};
 
 use crate::drive::{Drive, IoOp, IoReq};
 use crate::profile::DriveClass;
@@ -87,7 +81,7 @@ pub fn run(
     };
 
     let q_drive = drive.clone();
-    let q_fn = move |qid: u16, dev: &UblkDev| queue_loop(qid, dev, q_drive.clone());
+    let q_fn = move |qid: u16, dev: &Arc<UblkDev>| queue_loop(qid, dev, q_drive.clone());
     let on_start = move |ctrl: &UblkCtrl| started(ctrl.dev_info().dev_id as i32);
 
     ctrl.run_target(tgt_init, q_fn, on_start)
@@ -143,7 +137,7 @@ fn set_params(dev: &mut UblkDev, drive: &Drive) {
         zoned = sys::ublk_param_zoned {
             max_open_zones: z.max_open(),
             max_active_zones: z.max_active(),
-            max_zone_append_sectors: dev.dev_info.max_io_buf_bytes >> 9,
+            max_zone_append_sectors: dev.dev_info().max_io_buf_bytes >> 9,
             ..Default::default()
         };
     }
@@ -157,7 +151,7 @@ fn set_params(dev: &mut UblkDev, drive: &Drive) {
             physical_bs_shift: pbs_shift,
             io_min_shift: pbs_shift,
             io_opt_shift: pbs_shift,
-            max_sectors: dev.dev_info.max_io_buf_bytes >> 9,
+            max_sectors: dev.dev_info().max_io_buf_bytes >> 9,
             chunk_sectors,
             dev_sectors: size >> 9,
             ..Default::default()
@@ -168,78 +162,28 @@ fn set_params(dev: &mut UblkDev, drive: &Drive) {
     };
 }
 
-fn queue_loop(qid: u16, dev: &UblkDev, drive: Arc<Drive>) {
-    let q = match UblkQueue::new(qid, dev) {
-        Ok(q) => Rc::new(q),
-        Err(e) => {
-            log::error!("queue {qid}: {e}");
-            return;
-        }
-    };
-    let exe_rc = Rc::new(smol::LocalExecutor::new());
-    let exe = exe_rc.clone();
-    let mut tasks = Vec::new();
-    for tag in q.tags() {
-        let q = q.clone();
+/// One task per tag on libublk's per-queue runtime, which also drives the
+/// queue's io_uring.
+fn queue_loop(qid: u16, dev: &Arc<UblkDev>, drive: Arc<Drive>) {
+    let res = UblkRuntime::run_io_tasks(dev, qid, move |q, tag| {
         let drive = drive.clone();
-        tasks.push(exe.spawn(async move {
+        async move {
             match io_task(&q, tag, &drive).await {
                 Err(UblkError::QueueIsDown) | Ok(()) => {}
                 Err(e) => log::error!("queue {qid} tag {tag}: {e}"),
             }
-        }));
+            Ok(())
+        }
+    });
+    if let Err(e) = res {
+        log::error!("queue {qid}: {e}");
     }
-    smol::block_on(exe_rc.run(async move {
-        let run_ops = || while exe.try_tick() {};
-        let done = || tasks.iter().all(|t| t.is_finished());
-        if let Err(e) = event_loop(&q, run_ops, done).await {
-            log::error!("queue {qid} event loop: {e}");
-        }
-    }));
 }
 
-/// libublk's `wait_and_handle_io_events`, except the wait isn't counted as
-/// iowait. Every tag keeps a fetch command in flight, so an idle queue
-/// thread parked in io_uring_enter would otherwise show up as a task
-/// blocked on I/O forever: one per queue in iowait, vmstat's `b` column and
-/// /proc/pressure/io. IORING_ENTER_NO_IOWAIT (Linux 6.15) turns that off.
-async fn event_loop(
-    q: &UblkQueue<'_>,
-    run_ops: impl Fn(),
-    done: impl Fn() -> bool,
-) -> Result<(), UblkError> {
-    let flags = if libublk::with_task_io_ring(|r| r.params().is_feature_no_iowait()) {
-        EnterFlags::NO_IOWAIT
-    } else {
-        EnterFlags::empty()
-    };
-    let idle = Timespec::new().sec(20);
-    let poll = || async {
-        let stopping = q.is_stopping();
-        let res = libublk::with_task_io_ring_mut(|r| {
-            let args = SubmitArgs::new().timespec(&idle);
-            r.submitter()
-                .submit_with_args_and_flags(usize::from(!stopping), &args, flags)
-        });
-        match res {
-            _ if stopping => Err(UblkError::QueueIsDown),
-            Err(e) if e.raw_os_error() == Some(libc::ETIME) => Ok(true),
-            Err(e) => Err(UblkError::IOError(e)),
-            Ok(_) => Ok(false),
-        }
-    };
-    let reap = |timed_out| {
-        ublk_reap_io_events_with_update_queue(q, timed_out, None, |cqe| {
-            ublk_wake_task(cqe.user_data(), cqe)
-        })
-    };
-    libublk::run_uring_tasks(poll, reap, run_ops, done).await
-}
-
-async fn io_task(q: &UblkQueue<'_>, tag: u16, drive: &Drive) -> Result<(), UblkError> {
-    let mut buf = vec![0u8; q.dev.dev_info.max_io_buf_bytes as usize];
-    q.submit_io_prep_cmd(tag, BufDesc::Slice(&[]), 0, None)
-        .await?;
+async fn io_task(q: &UblkQueue, tag: u16, drive: &Drive) -> Result<(), UblkError> {
+    let mut buf = vec![0u8; q.dev().dev_info().max_io_buf_bytes as usize];
+    // User copy: no buffer to register, data moves through the char device.
+    q.submit_io_prep_cmd(tag, BufDesc::Slice(&[])).await?;
     loop {
         let (res, append_lba) = handle_io(q, tag, &mut buf, drive).await;
         let desc = match append_lba {
@@ -251,18 +195,13 @@ async fn io_task(q: &UblkQueue<'_>, tag: u16, drive: &Drive) -> Result<(), UblkE
 }
 
 /// The ublk char device, for copying request data in and out.
-fn cdev(q: &UblkQueue<'_>) -> ManuallyDrop<File> {
-    // SAFETY: fds[0] is /dev/ublkcN, owned by the UblkDev which outlives
+fn cdev(q: &UblkQueue) -> ManuallyDrop<File> {
+    // SAFETY: fds()[0] is /dev/ublkcN, owned by the UblkDev which outlives
     // the queue; ManuallyDrop stops us closing it.
-    ManuallyDrop::new(unsafe { File::from_raw_fd(q.dev.tgt.fds[0]) })
+    ManuallyDrop::new(unsafe { File::from_raw_fd(q.dev().tgt.fds()[0]) })
 }
 
-async fn handle_io(
-    q: &UblkQueue<'_>,
-    tag: u16,
-    buf: &mut [u8],
-    drive: &Drive,
-) -> (i32, Option<u64>) {
+async fn handle_io(q: &UblkQueue, tag: u16, buf: &mut [u8], drive: &Drive) -> (i32, Option<u64>) {
     let iod = q.get_iod(tag);
     let offset = iod.start_sector << 9;
     let pos = UblkIOCtx::ublk_user_copy_pos(q.get_qid(), tag, 0);
@@ -324,11 +263,15 @@ async fn sleep_until(when: Instant) {
         if when <= now || STOPPING.load(Ordering::Relaxed) {
             return;
         }
-        let d = (when - now).min(SLEEP_SLICE);
-        let ts = io_uring::types::Timespec::new()
-            .sec(d.as_secs())
-            .nsec(d.subsec_nanos());
-        let sqe = io_uring::opcode::Timeout::new(&ts).build();
-        let _ = ublk_submit_sqe_async(sqe, UblkUringData::Target as u64).await;
+        let slept = match ops::sleep((when - now).min(SLEEP_SLICE)) {
+            Ok(timer) => timer.await,
+            Err(e) => Err(e),
+        };
+        // Retrying a broken ring would spin until `when`, which a hang
+        // fault can put an hour out.
+        if let Err(e) = slept {
+            log::warn!("emulated delay cut short: {e}");
+            return;
+        }
     }
 }
