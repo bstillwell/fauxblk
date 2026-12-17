@@ -26,9 +26,14 @@ tempfile = "3"
 libublk = "0.5"
 signal-hook = "0.3"
 
-[profile.release]
 # A panic in a queue's I/O task would otherwise be caught by the runtime and
-# leave that tag's request stuck forever; die visibly instead.
+# leave that tag's request stuck forever, and could free a buffer the kernel
+# is still reading or writing; die visibly instead. Tests ignore this and
+# still unwind.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
 panic = "abort"
 
 [package.metadata.deb]

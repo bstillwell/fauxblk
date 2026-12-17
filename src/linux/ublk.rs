@@ -2,18 +2,19 @@
 
 use std::fs::File;
 use std::mem::ManuallyDrop;
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::FileExt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
 use libublk::io::{UblkDev, UblkIOCtx, UblkQueue};
+use libublk::ops::TgtFd;
 use libublk::{BufDesc, UblkError, UblkFlags, UblkRuntime, ops, sys};
 
-use crate::drive::{Drive, IoOp, IoReq};
+use crate::drive::{BackingOp, Drive, IoOp, IoReq, Prepared};
 use crate::profile::DriveClass;
 use crate::zones::BLK_ZONE_SIZE;
 
@@ -24,6 +25,18 @@ const IO_BUF_BYTES: u32 = 1 << 20;
 /// device teardown.
 static STOPPING: AtomicBool = AtomicBool::new(false);
 const SLEEP_SLICE: Duration = Duration::from_millis(250);
+
+/// Where every queue ring has the drive's files registered, as returned by
+/// `add_fd` when the target was set up.
+#[derive(Debug, Clone, Copy)]
+struct Files {
+    /// The backing file.
+    data: u16,
+}
+
+/// How many times a backing op that says "try again" is retried before the
+/// request fails with EIO.
+const EAGAIN_RETRIES: u32 = 4;
 
 pub struct UblkOptions {
     /// Requested device id, -1 to let the kernel pick.
@@ -71,9 +84,15 @@ pub fn run(
         .build()
         .context("creating ublk device (is ublk_drv loaded?)")?;
 
+    let files = Arc::new(OnceLock::new());
+    let tgt_files = files.clone();
     let tgt_drive = drive.clone();
     let tgt_init = move |dev: &mut UblkDev| {
         set_params(dev, &tgt_drive);
+        let data = dev.tgt.add_fd(tgt_drive.backing().file().as_raw_fd())?;
+        tgt_files
+            .set(Files { data })
+            .expect("the target is set up once");
         dev.set_target_json(
             serde_json::json!({ "fauxblk": { "name": name, "class": class.to_string() } }),
         );
@@ -81,7 +100,10 @@ pub fn run(
     };
 
     let q_drive = drive.clone();
-    let q_fn = move |qid: u16, dev: &Arc<UblkDev>| queue_loop(qid, dev, q_drive.clone());
+    let q_fn = move |qid: u16, dev: &Arc<UblkDev>| {
+        let files = *files.get().expect("target set up before its queues");
+        queue_loop(qid, dev, q_drive.clone(), files)
+    };
     let on_start = move |ctrl: &UblkCtrl| started(ctrl.dev_info().dev_id as i32);
 
     ctrl.run_target(tgt_init, q_fn, on_start)
@@ -164,11 +186,11 @@ fn set_params(dev: &mut UblkDev, drive: &Drive) {
 
 /// One task per tag on libublk's per-queue runtime, which also drives the
 /// queue's io_uring.
-fn queue_loop(qid: u16, dev: &Arc<UblkDev>, drive: Arc<Drive>) {
+fn queue_loop(qid: u16, dev: &Arc<UblkDev>, drive: Arc<Drive>, files: Files) {
     let res = UblkRuntime::run_io_tasks(dev, qid, move |q, tag| {
         let drive = drive.clone();
         async move {
-            match io_task(&q, tag, &drive).await {
+            match io_task(&q, tag, &drive, files).await {
                 Err(UblkError::QueueIsDown) | Ok(()) => {}
                 Err(e) => log::error!("queue {qid} tag {tag}: {e}"),
             }
@@ -180,12 +202,14 @@ fn queue_loop(qid: u16, dev: &Arc<UblkDev>, drive: Arc<Drive>) {
     }
 }
 
-async fn io_task(q: &UblkQueue, tag: u16, drive: &Drive) -> Result<(), UblkError> {
+async fn io_task(q: &UblkQueue, tag: u16, drive: &Drive, files: Files) -> Result<(), UblkError> {
+    // This tag's buffer. Backing-file ops read into and write from it by
+    // raw pointer; see transfer() for why that's sound.
     let mut buf = vec![0u8; q.dev().dev_info().max_io_buf_bytes as usize];
     // User copy: no buffer to register, data moves through the char device.
     q.submit_io_prep_cmd(tag, BufDesc::Slice(&[])).await?;
     loop {
-        let (res, append_lba) = handle_io(q, tag, &mut buf, drive).await;
+        let (res, append_lba) = handle_io(q, tag, &mut buf, drive, files).await;
         let desc = match append_lba {
             Some(lba) => BufDesc::ZonedAppendLba(lba),
             None => BufDesc::Slice(&[]),
@@ -201,7 +225,13 @@ fn cdev(q: &UblkQueue) -> ManuallyDrop<File> {
     ManuallyDrop::new(unsafe { File::from_raw_fd(q.dev().tgt.fds()[0]) })
 }
 
-async fn handle_io(q: &UblkQueue, tag: u16, buf: &mut [u8], drive: &Drive) -> (i32, Option<u64>) {
+async fn handle_io(
+    q: &UblkQueue,
+    tag: u16,
+    buf: &mut [u8],
+    drive: &Drive,
+    files: Files,
+) -> (i32, Option<u64>) {
     let iod = q.get_iod(tag);
     let offset = iod.start_sector << 9;
     let pos = UblkIOCtx::ublk_user_copy_pos(q.get_qid(), tag, 0);
@@ -248,7 +278,12 @@ async fn handle_io(q: &UblkQueue, tag: u16, buf: &mut [u8], drive: &Drive) -> (i
     {
         return (-libc::EIO, None);
     }
-    let done = drive.submit(&req, buf);
+    // Copied in before prepare, so a failed copy never moves a write
+    // pointer.
+    let p = drive.prepare(&req, Instant::now());
+    let host = run_backing(q, files, drive, &p, buf).await;
+    let done = drive.complete(p, host);
+    // Copied out inside the emulated delay, so the copy isn't lateness.
     if op == IoOp::Read && done.result > 0 && cdev.write_all_at(&buf[..len], pos).is_err() {
         drive.record_completion(done.complete_at, Instant::now());
         return (-libc::EIO, None);
@@ -256,6 +291,84 @@ async fn handle_io(q: &UblkQueue, tag: u16, buf: &mut [u8], drive: &Drive) -> (i
     sleep_until(done.complete_at).await;
     drive.record_completion(done.complete_at, Instant::now());
     (done.result, done.append_offset.map(|off| off >> 9))
+}
+
+/// Run a prepared request's backing work. Plain reads and writes go through
+/// the queue's io_uring, so a page-cache miss or a throttled write stalls
+/// only this tag; everything else still blocks the queue thread for now.
+/// Returns a positive errno on failure.
+async fn run_backing(
+    q: &UblkQueue,
+    files: Files,
+    drive: &Drive,
+    p: &Prepared,
+    buf: &mut [u8],
+) -> Result<(), i32> {
+    let data = q.fixed_fd(files.data);
+    match p.op {
+        BackingOp::Read { offset, len } => transfer(data, Dir::Read, &mut buf[..len], offset).await,
+        BackingOp::Write {
+            offset,
+            len,
+            dsync: false,
+        } => transfer(data, Dir::Write, &mut buf[..len], offset).await,
+        _ => drive.perform(p, buf),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dir {
+    Read,
+    Write,
+}
+
+/// Move all of `buf` between memory and `file` at `offset` through the
+/// queue's io_uring, resubmitting the rest after a short transfer. A
+/// transfer that makes no progress is EIO; "try again" is retried a few
+/// times, then EIO. Returns a positive errno on failure.
+async fn transfer(file: TgtFd, dir: Dir, buf: &mut [u8], mut offset: u64) -> Result<(), i32> {
+    let mut done = 0;
+    let mut retries = 0;
+    while done < buf.len() {
+        let rest = &mut buf[done..];
+        // A request is at most the 1 MiB buffer.
+        let len = rest.len() as u32;
+        // SAFETY: the kernel uses `rest` until the op's completion is
+        // reaped, which, if the future were dropped first, could be after
+        // `rest` is freed. It never is:
+        // 1. the queue runtime waits for every io task to finish, and an
+        //    io task always awaits its op to completion;
+        // 2. if the ring fails, libublk leaks the runtime and its tasks
+        //    rather than freeing them;
+        // 3. panics abort (see Cargo.toml), so no task unwinds mid-op.
+        // `rest` is this tag's own buffer, and this is the tag's only op
+        // in flight, so nothing else touches it meanwhile.
+        let op = unsafe {
+            match dir {
+                Dir::Read => ops::read_at_raw(file, rest.as_mut_ptr(), len, offset),
+                Dir::Write => ops::write_at_raw(file, rest.as_ptr(), len, offset),
+            }
+        };
+        let res = match op {
+            Ok(op) => op.await,
+            Err(e) => {
+                log::warn!("queueing backing {dir:?}: {e}");
+                -libc::EIO
+            }
+        };
+        match res {
+            n if n > 0 => {
+                done += n as usize;
+                offset += n as u64;
+                retries = 0;
+            }
+            0 => return Err(libc::EIO),
+            e if e == -libc::EAGAIN && retries < EAGAIN_RETRIES => retries += 1,
+            e if e == -libc::EAGAIN => return Err(libc::EIO),
+            e => return Err(-e),
+        }
+    }
+    Ok(())
 }
 
 /// Park this request on the queue's io_uring until the drive model says
