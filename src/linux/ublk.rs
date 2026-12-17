@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use libublk::ctrl::{UblkCtrl, UblkCtrlBuilder};
 use libublk::io::{UblkDev, UblkIOCtx, UblkQueue};
-use libublk::ops::TgtFd;
+use libublk::ops::{RawOp, TgtFd};
 use libublk::{BufDesc, UblkError, UblkFlags, UblkRuntime, ops, sys};
 
 use crate::drive::{BackingOp, Drive, IoOp, IoReq, Prepared};
@@ -36,9 +36,9 @@ struct Files {
     dsync: u16,
 }
 
-/// How many times a backing op that says "try again" is retried before the
-/// request fails with EIO.
-const EAGAIN_RETRIES: u32 = 4;
+/// How many times a backing op that says "try again" (EAGAIN) or was
+/// interrupted (EINTR) is retried before the request fails with EIO.
+const RETRIES: u32 = 4;
 
 pub struct UblkOptions {
     /// Requested device id, -1 to let the kernel pick.
@@ -314,13 +314,13 @@ async fn run_backing(q: &UblkQueue, files: Files, p: &Prepared, buf: &mut [u8]) 
             let file = if dsync { q.fixed_fd(files.dsync) } else { data };
             transfer(file, Dir::Write, &mut buf[..len], offset).await
         }
-        BackingOp::Sync => queued("fdatasync", ops::fsync(data, true)).await,
+        BackingOp::Sync => errno_of(run_op("fdatasync", || ops::fsync(data, true)).await),
         BackingOp::Punch(ref ranges) => {
             // Discard and write-zeroes give one range, a zone reset one,
             // a reset-all one per sequential zone holding data.
             const PUNCH: i32 = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
             for &(off, len) in ranges {
-                queued("hole punch", ops::fallocate(data, PUNCH, off, len)).await?;
+                errno_of(run_op("hole punch", || ops::fallocate(data, PUNCH, off, len)).await)?;
             }
             Ok(())
         }
@@ -328,19 +328,31 @@ async fn run_backing(q: &UblkQueue, files: Files, p: &Prepared, buf: &mut [u8]) 
     }
 }
 
-/// Await a backing op that has no data to move: `Ok` or a positive errno.
-/// One that couldn't be queued on the ring is EIO.
-async fn queued(what: &str, op: Result<ops::RawOp, UblkError>) -> Result<(), i32> {
-    match op {
-        Ok(op) => match op.await {
-            res if res < 0 => Err(-res),
-            _ => Ok(()),
-        },
-        Err(e) => {
-            log::warn!("queueing backing {what}: {e}");
-            Err(libc::EIO)
+/// Submit a backing op, built by `submit`, and await it, submitting it
+/// again a few times if it says "try again" or was interrupted. Returns
+/// its result: bytes moved or a negative errno. An op that couldn't be
+/// queued on the ring is -EIO.
+async fn run_op(what: &str, mut submit: impl FnMut() -> Result<RawOp, UblkError>) -> i32 {
+    let mut retries = 0;
+    loop {
+        let res = match submit() {
+            Ok(op) => op.await,
+            Err(e) => {
+                log::warn!("queueing backing {what}: {e}");
+                return -libc::EIO;
+            }
+        };
+        match res {
+            e if e != -libc::EAGAIN && e != -libc::EINTR => return e,
+            _ if retries < RETRIES => retries += 1,
+            _ => return -libc::EIO,
         }
     }
+}
+
+/// A result from [`run_op`] as `Ok` or a positive errno.
+fn errno_of(res: i32) -> Result<(), i32> {
+    if res < 0 { Err(-res) } else { Ok(()) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,13 +361,21 @@ enum Dir {
     Write,
 }
 
+impl Dir {
+    fn name(self) -> &'static str {
+        match self {
+            Dir::Read => "read",
+            Dir::Write => "write",
+        }
+    }
+}
+
 /// Move all of `buf` between memory and `file` at `offset` through the
 /// queue's io_uring, resubmitting the rest after a short transfer. A
-/// transfer that makes no progress is EIO; "try again" is retried a few
-/// times, then EIO. Returns a positive errno on failure.
+/// transfer that makes no progress is EIO. Returns a positive errno on
+/// failure.
 async fn transfer(file: TgtFd, dir: Dir, buf: &mut [u8], mut offset: u64) -> Result<(), i32> {
     let mut done = 0;
-    let mut retries = 0;
     while done < buf.len() {
         let rest = &mut buf[done..];
         // A request is at most the 1 MiB buffer.
@@ -370,28 +390,20 @@ async fn transfer(file: TgtFd, dir: Dir, buf: &mut [u8], mut offset: u64) -> Res
         // 3. panics abort (see Cargo.toml), so no task unwinds mid-op.
         // `rest` is this tag's own buffer, and this is the tag's only op
         // in flight, so nothing else touches it meanwhile.
-        let op = unsafe {
+        let ptr = rest.as_mut_ptr();
+        let res = run_op(dir.name(), || unsafe {
             match dir {
-                Dir::Read => ops::read_at_raw(file, rest.as_mut_ptr(), len, offset),
-                Dir::Write => ops::write_at_raw(file, rest.as_ptr(), len, offset),
+                Dir::Read => ops::read_at_raw(file, ptr, len, offset),
+                Dir::Write => ops::write_at_raw(file, ptr, len, offset),
             }
-        };
-        let res = match op {
-            Ok(op) => op.await,
-            Err(e) => {
-                log::warn!("queueing backing {dir:?}: {e}");
-                -libc::EIO
-            }
-        };
+        })
+        .await;
         match res {
             n if n > 0 => {
                 done += n as usize;
                 offset += n as u64;
-                retries = 0;
             }
             0 => return Err(libc::EIO),
-            e if e == -libc::EAGAIN && retries < EAGAIN_RETRIES => retries += 1,
-            e if e == -libc::EAGAIN => return Err(libc::EIO),
             e => return Err(-e),
         }
     }
