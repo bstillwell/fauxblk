@@ -517,6 +517,35 @@ fn stop(sock: &Path, status: &serde_json::Value, wait: Option<Duration>) -> Resu
     Ok(())
 }
 
+/// Lateness: how far requests finished past their modeled time, with the
+/// non-empty log2 buckets on one line.
+fn print_lateness(l: &serde_json::Value) {
+    let Some(requests) = l["requests"].as_u64() else {
+        return;
+    };
+    let us = |n: u64| match n {
+        0..1_000 => format!("{n}us"),
+        1_000..1_000_000 => format!("{}ms", n / 1_000),
+        _ => format!("{}s", n / 1_000_000),
+    };
+    println!(
+        "lateness:     {requests} requests, max {}",
+        us(l["max_us"].as_u64().unwrap_or(0))
+    );
+    let buckets: Vec<String> = l["histogram_us"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|b| match b["lt"].as_u64() {
+            Some(lt) => format!("<{} {}", us(lt), b["count"]),
+            None => format!(">={} {}", us(1 << 31), b["count"]),
+        })
+        .collect();
+    if !buckets.is_empty() {
+        println!("  {}", buckets.join("  "));
+    }
+}
+
 fn print_status(s: &serde_json::Value) {
     let e = &s["errors"];
     println!(
@@ -557,6 +586,7 @@ fn print_status(s: &serde_json::Value) {
     if !active.is_empty() {
         println!("faults:       {}", active.join(", "));
     }
+    print_lateness(&s["lateness"]);
     if let Some(defects) = s["defects"].as_array().filter(|d| !d.is_empty()) {
         println!("defects ({} total):", s["defect_count"]);
         for d in defects {

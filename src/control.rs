@@ -194,6 +194,7 @@ pub fn status(drive: &Drive) -> Value {
         "latency": f.latency,
         "wear": f.wear,
         "aging": f.aging,
+        "lateness": drive.lateness(),
     })
 }
 

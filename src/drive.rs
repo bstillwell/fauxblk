@@ -11,6 +11,7 @@ use rand::Rng;
 
 use crate::backing::Backing;
 use crate::fault::{Defect, Fault, Geom, Verdict};
+use crate::lateness::{Lateness, LatenessStats};
 use crate::model::{self, MediaModel};
 use crate::proto::nvme_admin;
 use crate::proto::{Action, ata};
@@ -115,6 +116,8 @@ pub struct Drive {
     zones: Option<Mutex<ZoneTable>>,
     /// Faults that don't survive a restart.
     hang_until: Mutex<Option<Instant>>,
+    /// How far requests finish past their modeled time. Runtime only.
+    lateness: Lateness,
     selftest: Mutex<Option<Running>>,
     selftest_speedup: f64,
     attached: Mutex<Option<Attached>>,
@@ -183,6 +186,7 @@ impl Drive {
             model: Mutex::new(model),
             zones,
             hang_until: Mutex::new(None),
+            lateness: Lateness::default(),
             selftest: Mutex::new(None),
             selftest_speedup: opts.selftest_speedup.max(1e-3),
             attached: Mutex::new(None),
@@ -378,6 +382,18 @@ impl Drive {
             complete_at: p.ok_at,
             append_offset: p.append_offset,
         }
+    }
+
+    /// Note that a request [`complete`](Self::complete) said would finish
+    /// at `due` reached the host at `at`.
+    pub fn record_completion(&self, due: Instant, at: Instant) {
+        self.lateness.record(due, at);
+    }
+
+    /// How far requests have finished past their modeled time since the
+    /// daemon started.
+    pub fn lateness(&self) -> LatenessStats {
+        self.lateness.stats()
     }
 
     /// How long a self-test takes on the real drive, in minutes.
@@ -1415,6 +1431,90 @@ mod split_tests {
             d.submit(&req(IoOp::Write, zone + 4096, 4096), &mut buf)
                 .result,
             4096
+        );
+    }
+}
+
+#[cfg(test)]
+mod lateness_tests {
+    //! Lateness: how far requests finish past the time the drive modeled.
+    use super::*;
+    use crate::fault::Fault;
+    use crate::profile::Profile;
+    use std::time::Duration;
+
+    fn drive(dir: &Path) -> Drive {
+        let path = dir.join("d.img");
+        let st = DriveState::new("d", Profile::find("generic-nvme").unwrap());
+        Backing::create(&path, st.size_bytes()).unwrap();
+        st.save(&sidecar_path(&path)).unwrap();
+        Drive::open(&path).unwrap()
+    }
+
+    fn read() -> IoReq {
+        IoReq {
+            op: IoOp::Read,
+            offset: 0,
+            len: 4096,
+            fua: false,
+        }
+    }
+
+    /// A frontend that waits out the modeled delay, then finishes.
+    fn serve(d: &Drive, stall: Duration) {
+        let done = d.submit(&read(), &mut [0u8; 4096]);
+        std::thread::sleep(stall);
+        std::thread::sleep(done.complete_at.saturating_duration_since(Instant::now()));
+        d.record_completion(done.complete_at, Instant::now());
+    }
+
+    #[test]
+    fn injected_latency_is_not_lateness() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path());
+        d.inject(&Fault::Latency {
+            ms: 200,
+            probability: 1.0,
+        })
+        .unwrap();
+        let start = Instant::now();
+        serve(&d, Duration::ZERO);
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        let l = d.lateness();
+        assert_eq!(l.requests, 1);
+        assert!(l.max_us < 50_000, "max {}us", l.max_us);
+    }
+
+    #[test]
+    fn host_stalls_are_lateness() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path());
+        serve(&d, Duration::ZERO);
+        // a host stall well past the ~100us the model allows for a read
+        serve(&d, Duration::from_millis(40));
+        let l = d.lateness();
+        assert_eq!(l.requests, 2);
+        assert!(l.max_us >= 39_000, "max {}us", l.max_us);
+        assert_eq!(l.histogram_us.iter().map(|b| b.count).sum::<u64>(), 2);
+    }
+
+    #[test]
+    fn histogram_buckets_are_log2_microseconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path());
+        let due = Instant::now();
+        for us in [0, 0, 1, 3, 1_000_000] {
+            d.record_completion(due, due + Duration::from_micros(us));
+        }
+        // early completions (a stop cuts the delay short) count as on time
+        d.record_completion(due + Duration::from_secs(1), due);
+        let l = d.lateness();
+        assert_eq!(l.requests, 6);
+        assert_eq!(l.max_us, 1_000_000);
+        let got: Vec<_> = l.histogram_us.iter().map(|b| (b.lt, b.count)).collect();
+        assert_eq!(
+            got,
+            vec![(Some(1), 3), (Some(2), 1), (Some(4), 1), (Some(1 << 20), 1)]
         );
     }
 }

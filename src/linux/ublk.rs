@@ -250,9 +250,11 @@ async fn handle_io(q: &UblkQueue, tag: u16, buf: &mut [u8], drive: &Drive) -> (i
     }
     let done = drive.submit(&req, buf);
     if op == IoOp::Read && done.result > 0 && cdev.write_all_at(&buf[..len], pos).is_err() {
+        drive.record_completion(done.complete_at, Instant::now());
         return (-libc::EIO, None);
     }
     sleep_until(done.complete_at).await;
+    drive.record_completion(done.complete_at, Instant::now());
     (done.result, done.append_offset.map(|off| off >> 9))
 }
 
