@@ -151,6 +151,13 @@ pub fn status(drive: &Drive) -> Value {
     let poh = drive.power_on_secs();
     let temp = drive.temperature_c();
     let geom = drive.geom();
+    // Filesystem and /proc lookups first: the request path takes the state
+    // lock, so it mustn't be held across syscalls.
+    let unit = systemd_unit();
+    let backing = drive
+        .backing_path()
+        .canonicalize()
+        .unwrap_or_else(|_| drive.backing_path().to_path_buf());
     let st = drive.state();
     let f = &st.faults;
     let defects: Vec<Value> = f
@@ -163,8 +170,8 @@ pub fn status(drive: &Drive) -> Value {
     json!({
         "name": st.name,
         "pid": std::process::id(),
-        "unit": systemd_unit(),
-        "backing": drive.backing_path().canonicalize().unwrap_or_else(|_| drive.backing_path().to_path_buf()),
+        "unit": unit,
+        "backing": backing,
         "size_bytes": st.size_bytes(),
         "block_dev": attached.as_ref().map(|a| format!("/dev/ublkb{}", a.ublk_id)),
         "mgmt_dev": attached.and_then(|a| a.mgmt_dev),
@@ -187,6 +194,7 @@ pub fn status(drive: &Drive) -> Value {
         "latency": f.latency,
         "wear": f.wear,
         "aging": f.aging,
+        "lateness": drive.lateness(),
     })
 }
 

@@ -224,6 +224,9 @@ timeouts, so latency is real wall-clock latency.
 - The management devices only support 64-bit callers.
 - Write pointers and counters are saved every minute and on clean shutdown.
   A `kill -9` can lose the last minute of zone state.
+- Until libublk 0.5.1, each queue thread counts as blocked on I/O while
+  idle (iowait, vmstat's `b` column, /proc/pressure/io) and wakes once a
+  second.
 
 ## Tests
 
@@ -232,10 +235,14 @@ cargo test                              # unit tests, any OS
 sudo tests/integration/hdd-timing.sh    # Linux: needs ublk_drv, fio
 sudo tests/integration/nvme-timing.sh
 sudo tests/integration/smr-zones.sh
+sudo tests/integration/zone-reset-race.sh  # resets racing writes to their zone
 sudo tests/integration/dmsmr.sh
 sudo tests/integration/faults.sh
 sudo tests/integration/mgmt.sh          # needs smartmontools, nvme-cli
 sudo tests/integration/manage.sh        # list, stop, remove
+sudo tests/integration/data-verify.sh   # checksummed fio on every drive class
+sudo tests/integration/write-zeroes.sh  # blkdiscard -z reads back as zeroes
+sudo tests/integration/stop-hang.sh     # stop doesn't wait out a hang fault
 ```
 
 The integration scripts take a profile name as their first argument.

@@ -3,7 +3,7 @@
 //! behaviour can be unit tested without a kernel.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -11,6 +11,8 @@ use rand::Rng;
 
 use crate::backing::Backing;
 use crate::fault::{Defect, Fault, Geom, Verdict};
+use crate::fence::{Turn, ZoneFence};
+use crate::lateness::{Lateness, LatenessStats};
 use crate::model::{self, MediaModel};
 use crate::proto::nvme_admin;
 use crate::proto::{Action, ata};
@@ -33,6 +35,13 @@ pub enum IoOp {
     ZoneResetAll,
 }
 
+impl IoOp {
+    /// Whether the request carries data through the I/O buffer.
+    pub fn moves_data(self) -> bool {
+        matches!(self, IoOp::Read | IoOp::Write | IoOp::ZoneAppend)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct IoReq {
     pub op: IoOp,
@@ -53,6 +62,62 @@ pub struct IoDone {
     pub append_offset: Option<u64>,
 }
 
+/// The backing-file work a request needs. The drive decides it; the
+/// frontend runs it, as blocking calls or as async ops, then hands the
+/// outcome to [`Drive::complete`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackingOp {
+    None,
+    /// Read `len` bytes at `offset` into the start of the request buffer.
+    Read {
+        offset: u64,
+        len: usize,
+    },
+    /// Write the start of the request buffer; `dsync` for FUA writes,
+    /// which must be durable before they complete. Those go through the
+    /// backing file's O_DSYNC handle, which makes only that write durable.
+    Write {
+        offset: u64,
+        len: usize,
+        dsync: bool,
+    },
+    /// Make everything written so far durable.
+    Sync,
+    /// Deallocate these (offset, length) ranges.
+    Punch(Vec<(u64, u64)>),
+}
+
+/// A request the drive has accepted and modeled, waiting on its backing
+/// work. From [`Drive::prepare`], for [`Drive::complete`].
+#[derive(Debug)]
+pub struct Prepared {
+    /// What to do to the backing file.
+    pub op: BackingOp,
+    /// Set when the drive failed the request itself; `op` is then `None`.
+    failed: Option<i32>,
+    /// When the drive finishes it if the backing work succeeds.
+    ok_at: Instant,
+    /// When it fails, here or on the host: hang and fault delays only.
+    err_at: Instant,
+    kind: IoOp,
+    len: u32,
+    append_offset: Option<u64>,
+    /// Its place among its zone's writes and resets, held until the
+    /// backing work is done.
+    turn: Option<Turn>,
+}
+
+impl Prepared {
+    /// Wait until the backing work may start: a zone reset's punch runs
+    /// after the writes accepted before it, and before those accepted
+    /// after it. Everything else is ready at once.
+    pub async fn turn(&self) {
+        if let Some(turn) = &self.turn {
+            turn.wait().await;
+        }
+    }
+}
+
 pub struct Drive {
     backing: Backing,
     path: PathBuf,
@@ -60,10 +125,17 @@ pub struct Drive {
     state: Mutex<DriveState>,
     /// When power-on time was last folded into the counters.
     last_tick: Mutex<Instant>,
+    /// Held for a whole save, so two saves can't land out of order. Nothing
+    /// on the request path takes it.
+    save_lock: Mutex<()>,
     model: Mutex<Box<dyn MediaModel>>,
     zones: Option<Mutex<ZoneTable>>,
+    /// Orders each zone's hole punches against its writes.
+    fence: Arc<ZoneFence>,
     /// Faults that don't survive a restart.
     hang_until: Mutex<Option<Instant>>,
+    /// How far requests finish past their modeled time. Runtime only.
+    lateness: Lateness,
     selftest: Mutex<Option<Running>>,
     selftest_speedup: f64,
     attached: Mutex<Option<Attached>>,
@@ -115,9 +187,12 @@ impl Drive {
             Box::new(model::Instantaneous)
         };
         model.set_utilization(utilization(&backing));
+        // The zone table is the live copy from here on; save() snapshots
+        // it afresh, so the state needn't carry (and clone) a stale one.
+        let saved_zones = state.zones.take();
         let zones = state.profile.zoned.as_ref().map(|zp| {
             let mut t = ZoneTable::new(zp, state.size_bytes());
-            if let Some(snap) = &state.zones {
+            if let Some(snap) = &saved_zones {
                 t.restore(snap);
             }
             Mutex::new(t)
@@ -128,9 +203,12 @@ impl Drive {
             sidecar,
             state: Mutex::new(state),
             last_tick: Mutex::new(Instant::now()),
+            save_lock: Mutex::new(()),
             model: Mutex::new(model),
             zones,
+            fence: Arc::default(),
             hang_until: Mutex::new(None),
+            lateness: Lateness::default(),
             selftest: Mutex::new(None),
             selftest_speedup: opts.selftest_speedup.max(1e-3),
             attached: Mutex::new(None),
@@ -194,64 +272,159 @@ impl Drive {
 
     /// Fold elapsed power-on time into the counters and write the sidecar.
     /// Also a convenient moment to tell the model how full the drive is.
+    ///
+    /// Only the in-memory snapshot happens under the drive's locks; the
+    /// write and fsync run with nothing held that the request path takes.
     pub fn save(&self) -> Result<()> {
-        self.model
-            .lock()
-            .unwrap()
-            .set_utilization(utilization(&self.backing));
+        let _saving = self.save_lock.lock().unwrap();
+        // fstat before taking the model lock, not under it
+        let used = utilization(&self.backing);
+        self.model.lock().unwrap().set_utilization(used);
         self.poll_selftest();
         let snap = self.zones().map(|z| z.snapshot());
-        let mut last = self.last_tick.lock().unwrap();
-        let elapsed = last.elapsed();
-        let geom = self.geom();
-        let mut st = self.state();
-        if snap.is_some() {
-            st.zones = snap;
-        }
-        st.faults.age_over(&geom, elapsed.as_secs());
-        st.counters.power_on_secs += elapsed.as_secs();
-        // keep the sub-second remainder for next time
-        *last = Instant::now() - std::time::Duration::from_nanos(elapsed.subsec_nanos() as u64);
-        st.save(&self.sidecar)
+        let mut copy = {
+            let mut last = self.last_tick.lock().unwrap();
+            let elapsed = last.elapsed();
+            let geom = self.geom();
+            let mut st = self.state();
+            st.faults.age_over(&geom, elapsed.as_secs());
+            st.counters.power_on_secs += elapsed.as_secs();
+            // keep the sub-second remainder for next time
+            *last = Instant::now() - std::time::Duration::from_nanos(elapsed.subsec_nanos() as u64);
+            st.clone()
+        };
+        // Serialize with no lock held that requests take: a big zoned
+        // drive has over 100k zones to write out.
+        copy.zones = snap;
+        DriveState::write_json(&self.sidecar, &copy.to_json()?)
     }
 
-    /// Service one request. `buf` is the data for writes and receives data
-    /// for reads; it must be at least `req.len` bytes for those ops.
+    /// Service one request with blocking backing-file I/O. `buf` is the
+    /// data for writes and receives data for reads; it must be at least
+    /// `req.len` bytes for those ops.
     pub fn submit(&self, req: &IoReq, buf: &mut [u8]) -> IoDone {
-        let now = Instant::now();
+        let p = self.prepare(req, Instant::now());
+        let host = self.perform(&p, buf);
+        self.complete(p, host)
+    }
+
+    /// Accept a request that arrived at `now`: check faults and the
+    /// request itself, move the zone's write pointer, and run the timing
+    /// model. Call in arrival order; the backing work may then run and
+    /// finish in any order.
+    ///
+    /// The model sees the request here, before its data lands, so a host
+    /// failure afterwards still counts against head position, caches and
+    /// bands, much as a real drive spends the time on a failed command.
+    pub fn prepare(&self, req: &IoReq, now: Instant) -> Prepared {
         let hang = self.hang_until.lock().unwrap().filter(|&t| t > now);
         let verdict = self.check_faults(req);
         let fault_delay = verdict.delay();
         let finish = |t: Instant| hang.map_or(t, |h| t.max(h)) + fault_delay;
+        let mut p = Prepared {
+            op: BackingOp::None,
+            failed: None,
+            ok_at: finish(now),
+            err_at: finish(now),
+            kind: req.op,
+            len: req.len,
+            append_offset: None,
+            turn: None,
+        };
         if let Verdict::Fail(errno, _) = verdict {
-            return IoDone {
-                result: -errno,
-                complete_at: finish(now),
-                append_offset: None,
-            };
+            p.failed = Some(errno);
+            return p;
         }
-        match self.do_io(req, buf) {
-            Ok(at) => {
+        match self.plan_io(req) {
+            Ok((op, at, turn)) => {
+                p.turn = turn;
                 // The model only needs to know where the head goes; an
                 // append is just a write once we know its offset.
                 let mut timed = *req;
                 timed.offset = at;
                 if req.op == IoOp::ZoneAppend {
                     timed.op = IoOp::Write;
+                    p.append_offset = Some(at);
                 }
                 let done = self.model.lock().unwrap().submit(&timed, now);
-                IoDone {
-                    result: req.len as i32,
-                    complete_at: finish(done),
-                    append_offset: (req.op == IoOp::ZoneAppend).then_some(at),
-                }
+                p.op = op;
+                p.ok_at = finish(done);
             }
-            Err(e) => IoDone {
-                result: -e,
-                complete_at: finish(now),
-                append_offset: None,
-            },
+            Err(e) => p.failed = Some(e),
         }
+        p
+    }
+
+    /// Run a prepared request's backing work with blocking calls on the
+    /// backing file, once it's the request's turn. Returns a positive errno
+    /// on failure.
+    pub fn perform(&self, p: &Prepared, buf: &mut [u8]) -> Result<(), i32> {
+        if let Some(turn) = &p.turn {
+            turn.wait_blocking();
+        }
+        match &p.op {
+            BackingOp::None => Ok(()),
+            BackingOp::Read { offset, len } => self.backing.read_at(&mut buf[..*len], *offset),
+            BackingOp::Write { offset, len, dsync } if *dsync => {
+                self.backing.write_at_dsync(&buf[..*len], *offset)
+            }
+            BackingOp::Write { offset, len, .. } => self.backing.write_at(&buf[..*len], *offset),
+            BackingOp::Sync => self.backing.sync(),
+            BackingOp::Punch(ranges) => ranges
+                .iter()
+                .try_for_each(|&(off, len)| self.backing.punch_hole(off, len)),
+        }
+        .map_err(errno)
+    }
+
+    /// Finish a prepared request once its backing work is done: `host` is
+    /// that work's outcome, a positive errno on failure. Counts it and says
+    /// what to tell the kernel, and when.
+    pub fn complete(&self, mut p: Prepared, host: Result<(), i32>) -> IoDone {
+        // The backing work is over, so whatever queued behind it in its
+        // zone can go.
+        drop(p.turn.take());
+        if let Some(e) = p.failed.or(host.err()) {
+            return IoDone {
+                result: -e,
+                complete_at: p.err_at,
+                append_offset: None,
+            };
+        }
+        let sectors = p.len as u64 / 512;
+        match p.kind {
+            IoOp::Read => {
+                let mut st = self.state();
+                st.counters.sectors_read += sectors;
+                st.counters.read_commands += 1;
+            }
+            IoOp::Write | IoOp::ZoneAppend => {
+                let mut st = self.state();
+                st.counters.sectors_written += sectors;
+                st.counters.write_commands += 1;
+            }
+            _ => {}
+        }
+        IoDone {
+            // Bytes moved, for the ops that move data; those fit in the
+            // I/O buffer. A discard's length can pass i32::MAX, and a
+            // negative result reads as an error.
+            result: if p.kind.moves_data() { p.len as i32 } else { 0 },
+            complete_at: p.ok_at,
+            append_offset: p.append_offset,
+        }
+    }
+
+    /// Note that a request [`complete`](Self::complete) said would finish
+    /// at `due` reached the host at `at`.
+    pub fn record_completion(&self, due: Instant, at: Instant) {
+        self.lateness.record(due, at);
+    }
+
+    /// How far requests have finished past their modeled time since the
+    /// daemon started.
+    pub fn lateness(&self) -> LatenessStats {
+        self.lateness.stats()
     }
 
     /// How long a self-test takes on the real drive, in minutes.
@@ -433,9 +606,17 @@ impl Drive {
         match req.op {
             IoOp::Read => st.faults.check_read(&geom, &health, off, len, poh),
             // For appends this checks the zone start rather than where the
-            // data lands; close enough for fault purposes.
-            IoOp::Write | IoOp::ZoneAppend => st.faults.check_write(&geom, &health, off, len, poh),
-            _ => st.faults.check_other(),
+            // data lands; close enough for fault purposes. Discard and
+            // write-zeroes overwrite the range like a write does, so a
+            // read-only drive refuses them and they reallocate pending
+            // sectors, just as the kernel's fallback writes would.
+            IoOp::Write | IoOp::ZoneAppend | IoOp::Discard | IoOp::WriteZeroes => {
+                st.faults.check_write(&geom, &health, off, len, poh)
+            }
+            IoOp::ZoneReset | IoOp::ZoneResetAll | IoOp::ZoneFinish => {
+                st.faults.check_zone_change()
+            }
+            IoOp::Flush | IoOp::ZoneOpen | IoOp::ZoneClose => st.faults.check_other(),
         }
     }
 
@@ -541,10 +722,12 @@ impl Drive {
         Ok(())
     }
 
-    /// Do the data side of a request. Returns the offset it actually
-    /// touched (which differs from the request for zone appends) or a
-    /// positive errno.
-    fn do_io(&self, req: &IoReq, buf: &mut [u8]) -> Result<u64, i32> {
+    /// Check a request against the drive's geometry and zones, and work
+    /// out its backing-file work. Moves write pointers and changes zone
+    /// states as it goes. Returns the work and the offset the request
+    /// really touches (which differs from the request for zone appends),
+    /// or a positive errno.
+    fn plan_io(&self, req: &IoReq) -> Result<(BackingOp, u64, Option<Turn>), i32> {
         let len = req.len as usize;
         let lbs = self.state().profile.geometry.logical_block_size as u64;
         // A flush has no range; the kernel sends it with sector -1, which
@@ -554,47 +737,69 @@ impl Drive {
         {
             return Err(libc::EINVAL);
         }
-        let mut at = req.offset;
-        match req.op {
+        let in_range = || match req.offset.checked_add(req.len as u64) {
+            Some(end) if end <= self.backing.size() => Ok(()),
+            _ => Err(libc::EIO),
+        };
+        let op = match req.op {
             IoOp::Read => {
-                self.backing
-                    .read_at(&mut buf[..len], req.offset)
-                    .map_err(errno)?;
-                let mut st = self.state();
-                st.counters.sectors_read += req.len as u64 / 512;
-                st.counters.read_commands += 1;
+                in_range()?;
+                BackingOp::Read {
+                    offset: req.offset,
+                    len,
+                }
             }
             IoOp::Write | IoOp::ZoneAppend => {
-                // Hold the zone lock across the write so the pointer and the
-                // data can't get out of step.
+                in_range()?;
+                // The pointer moves now and the data lands later, so
+                // appends queued behind this one get their own offsets.
+                // The write joins its zone's queue under the zone lock,
+                // which keeps it in step with any reset: see below.
                 let mut zones = self.zones();
-                if let Some(z) = zones.as_mut() {
-                    at = z
-                        .write(req.offset, req.len as u64, req.op == IoOp::ZoneAppend)
-                        .map_err(|e| -e)?;
-                } else if req.op == IoOp::ZoneAppend {
-                    return Err(libc::EOPNOTSUPP);
-                }
-                self.backing.write_at(&buf[..len], at).map_err(errno)?;
-                if req.fua {
-                    self.backing.sync().map_err(errno)?;
-                }
-                drop(zones);
-                let mut st = self.state();
-                st.counters.sectors_written += req.len as u64 / 512;
-                st.counters.write_commands += 1;
+                let (at, turn) = match zones.as_mut() {
+                    Some(z) => {
+                        let at = z
+                            .write(req.offset, req.len as u64, req.op == IoOp::ZoneAppend)
+                            .map_err(|e| -e)?;
+                        let zone = at / z.zone_bytes();
+                        (at, Some(self.fence.join(vec![zone], false)))
+                    }
+                    None if req.op == IoOp::ZoneAppend => return Err(libc::EOPNOTSUPP),
+                    None => (req.offset, None),
+                };
+                let op = BackingOp::Write {
+                    offset: at,
+                    len,
+                    dsync: req.fua,
+                };
+                return Ok((op, at, turn));
             }
-            IoOp::Flush => self.backing.sync().map_err(errno)?,
+            IoOp::Flush => BackingOp::Sync,
             IoOp::Discard | IoOp::WriteZeroes => {
-                self.backing
-                    .punch_hole(req.offset, req.len as u64)
-                    .map_err(errno)?;
+                in_range()?;
+                BackingOp::Punch(vec![(req.offset, req.len as u64)])
             }
             IoOp::ZoneOpen
             | IoOp::ZoneClose
             | IoOp::ZoneFinish
             | IoOp::ZoneReset
             | IoOp::ZoneResetAll => {
+                // A reset empties the zone now; its data goes when the hole
+                // punch lands, later. Left to run in any order, the punch
+                // would go wrong against writes to the same zone both ways
+                // round:
+                // - a write accepted before the reset could land after the
+                //   punch, and read back from beyond the write pointer;
+                // - a write accepted after it could land before the punch,
+                //   which would then zero data the drive has acknowledged.
+                // The kernel doesn't rule either out. blk-zoned leaves it
+                // to the host not to reset a zone with writes in flight,
+                // and while it has, since 6.19, failed regular writes to
+                // the zone start until the reset completes, native zone
+                // appends skip that check.
+                // So the punch takes the zones it empties exclusively, in
+                // the queue the writes join: it waits for the writes
+                // accepted before it, and holds back those accepted after.
                 let mut zones = self.zones().ok_or(libc::EOPNOTSUPP)?;
                 let drop_ranges = match req.op {
                     IoOp::ZoneOpen => zones.open(req.offset).map(|_| vec![]),
@@ -604,12 +809,17 @@ impl Drive {
                     _ => Ok(zones.reset_all()),
                 }
                 .map_err(|e| -e)?;
-                for (off, len) in drop_ranges {
-                    self.backing.punch_hole(off, len).map_err(errno)?;
+                if drop_ranges.is_empty() {
+                    BackingOp::None
+                } else {
+                    let zb = zones.zone_bytes();
+                    let emptied = drop_ranges.iter().map(|&(off, _)| off / zb).collect();
+                    let turn = self.fence.join(emptied, true);
+                    return Ok((BackingOp::Punch(drop_ranges), req.offset, Some(turn)));
                 }
             }
-        }
-        Ok(at)
+        };
+        Ok((op, req.offset, None))
     }
 }
 
@@ -663,6 +873,23 @@ mod tests {
     }
 
     #[test]
+    fn large_discards_and_write_zeroes_succeed() {
+        // set_params advertises up to 4 GiB per discard or write-zeroes;
+        // the byte count must not leak into the result as an i32.
+        let dir = tempfile::tempdir().unwrap();
+        let d = make_drive(dir.path(), "generic-nvme");
+        for op in [IoOp::Discard, IoOp::WriteZeroes] {
+            let big = IoReq {
+                op,
+                offset: 0,
+                len: u32::MAX >> 9 << 9,
+                fua: false,
+            };
+            assert_eq!(d.submit(&big, &mut []).result, 0, "{op:?}");
+        }
+    }
+
+    #[test]
     fn rejects_misaligned_and_out_of_range() {
         let dir = tempfile::tempdir().unwrap();
         let d = make_drive(dir.path(), "generic-smr-hm"); // 4Kn
@@ -703,6 +930,53 @@ mod tests {
         d.save().unwrap();
         let back = DriveState::load(&sidecar_path(&dir.path().join("d.img"))).unwrap();
         assert_eq!(back.counters.power_on_secs, 3600);
+    }
+
+    /// Writing and fsyncing the sidecar must not hold a lock the request
+    /// path takes, or every queue of the drive stalls for the whole save.
+    #[cfg(unix)]
+    #[test]
+    fn save_does_not_block_requests() {
+        use std::io::Read;
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let d = make_drive(dir.path(), "generic-hdd");
+        // Park the save in the middle of writing: opening a FIFO for
+        // writing blocks until someone opens it for reading.
+        let tmp = sidecar_path(&dir.path().join("d.img")).with_extension("json.tmp");
+        let c = std::ffi::CString::new(tmp.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+
+        let served = std::thread::scope(|s| {
+            let saver = s.spawn(|| d.save());
+            std::thread::sleep(Duration::from_millis(200));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let drive = &d;
+            let reader = s.spawn(move || {
+                let r = IoReq {
+                    op: IoOp::Read,
+                    offset: 0,
+                    len: 4096,
+                    fua: false,
+                };
+                tx.send(drive.submit(&r, &mut [0u8; 4096]).result).unwrap();
+            });
+            let served = rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            // Let the save finish: drain the FIFO, then be the writer its
+            // reopen-to-fsync waits for. fsync on a FIFO fails, which is fine.
+            let mut sink = Vec::new();
+            std::fs::File::open(&tmp)
+                .unwrap()
+                .read_to_end(&mut sink)
+                .unwrap();
+            drop(std::fs::OpenOptions::new().write(true).open(&tmp).unwrap());
+            let _ = saver.join().unwrap();
+            reader.join().unwrap();
+            served
+        });
+        assert!(served, "a read waited for the sidecar save");
     }
 }
 
@@ -821,6 +1095,29 @@ mod zoned_tests {
             d.submit(&req(IoOp::ZoneReset, 0, 0), &mut []).result,
             -libc::EOPNOTSUPP
         );
+    }
+
+    #[test]
+    fn read_only_drive_refuses_zone_reset_and_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = smr(dir.path());
+        let zb = d.zones().unwrap().zone_bytes();
+        let mut data = vec![0xa5u8; 8192];
+        assert_eq!(
+            d.submit(&req(IoOp::Write, 2 * zb, 8192), &mut data).result,
+            8192
+        );
+        d.inject(&Fault::ReadOnly).unwrap();
+        for op in [IoOp::ZoneReset, IoOp::ZoneFinish, IoOp::ZoneResetAll] {
+            assert_eq!(
+                d.submit(&req(op, 2 * zb, 0), &mut []).result,
+                -libc::EIO,
+                "{op:?}"
+            );
+        }
+        let mut back = vec![0u8; 8192];
+        d.submit(&req(IoOp::Read, 2 * zb, 8192), &mut back);
+        assert_eq!(back, data);
     }
 }
 
@@ -952,6 +1249,52 @@ mod fault_tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn read_only_drive_refuses_discard_and_write_zeroes() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path());
+        let mut data = vec![0xa5u8; 4096];
+        assert_eq!(
+            d.submit(&req(IoOp::Write, 2048, 4096), &mut data).result,
+            4096
+        );
+        d.inject(&Fault::ReadOnly).unwrap();
+        for op in [IoOp::Discard, IoOp::WriteZeroes] {
+            assert_eq!(
+                d.submit(&req(op, 2048, 4096), &mut []).result,
+                -libc::EIO,
+                "{op:?}"
+            );
+        }
+        let mut back = vec![0u8; 4096];
+        d.submit(&req(IoOp::Read, 2048, 4096), &mut back);
+        assert_eq!(back, data);
+    }
+
+    #[test]
+    fn discard_and_write_zeroes_clear_pending_sectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path());
+        for (op, lba) in [(IoOp::Discard, 2048), (IoOp::WriteZeroes, 4096)] {
+            d.inject(&Fault::Defect {
+                defect: Defect::Pending,
+                lba,
+                count: 1,
+            })
+            .unwrap();
+            assert_eq!(d.submit(&req(op, lba, 8192), &mut []).result, 0, "{op:?}");
+            let mut buf = vec![0u8; 4096];
+            assert_eq!(
+                d.submit(&req(IoOp::Read, lba, 4096), &mut buf).result,
+                4096,
+                "{op:?}"
+            );
+        }
+        let st = d.state();
+        assert_eq!(st.faults.pending(), 0);
+        assert_eq!(st.faults.counters.reallocated, 2);
+    }
 }
 
 #[cfg(test)]
@@ -987,5 +1330,318 @@ mod selftest_tests {
         let h = d.ata_health();
         assert_eq!(h.selftests[0].failing_lba, Some(5000));
         assert!(h.extended_test_minutes > 600);
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    //! Requests prepared in one order and completed in another, as they are
+    //! once backing-file I/O overlaps.
+    use super::*;
+    use crate::profile::{DriveClass, Profile};
+
+    fn drive(dir: &Path, profile: &str, timing: bool) -> Drive {
+        let path = dir.join("d.img");
+        let mut p = Profile::find(profile).unwrap();
+        if p.class == DriveClass::SmrHm {
+            p.set_capacity("8GB".parse().unwrap()).unwrap();
+            p.apply_override("zoned.conventional_zones=2").unwrap();
+        }
+        let st = DriveState::new("d", p);
+        Backing::create(&path, st.size_bytes()).unwrap();
+        st.save(&sidecar_path(&path)).unwrap();
+        Drive::open_with(
+            &path,
+            &DriveOptions {
+                timing,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn req(op: IoOp, offset: u64, len: u32) -> IoReq {
+        IoReq {
+            op,
+            offset,
+            len,
+            fua: false,
+        }
+    }
+
+    /// Run a prepared request's backing work and finish it.
+    fn finish(d: &Drive, p: Prepared, buf: &mut [u8]) -> IoDone {
+        let host = d.perform(&p, buf);
+        d.complete(p, host)
+    }
+
+    #[test]
+    fn zone_writes_completed_in_reverse() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path(), "generic-smr-hm", false);
+        let zone = 2 * d.zones().unwrap().zone_bytes(); // first sequential zone
+        let now = Instant::now();
+        let first = d.prepare(&req(IoOp::Write, zone, 4096), now);
+        let second = d.prepare(&req(IoOp::Write, zone + 4096, 4096), now);
+        assert_eq!(finish(&d, second, &mut [2u8; 4096]).result, 4096);
+        assert_eq!(finish(&d, first, &mut [1u8; 4096]).result, 4096);
+
+        let mut back = vec![0u8; 8192];
+        assert_eq!(
+            d.submit(&req(IoOp::Read, zone, 8192), &mut back).result,
+            8192
+        );
+        assert!(back[..4096].iter().all(|&b| b == 1));
+        assert!(back[4096..].iter().all(|&b| b == 2));
+        // the write pointer sits after both
+        assert_eq!(
+            d.submit(&req(IoOp::Write, zone + 8192, 4096), &mut [3u8; 4096])
+                .result,
+            4096
+        );
+    }
+
+    #[test]
+    fn concurrent_appends_get_their_own_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path(), "generic-smr-hm", false);
+        let zone = 2 * d.zones().unwrap().zone_bytes();
+        let now = Instant::now();
+        let prepared: Vec<_> = (0..3)
+            .map(|_| d.prepare(&req(IoOp::ZoneAppend, zone, 4096), now))
+            .collect();
+        let mut offsets: Vec<_> = prepared
+            .into_iter()
+            .enumerate()
+            .rev()
+            .map(|(i, p)| (i, finish(&d, p, &mut [i as u8; 4096]).append_offset))
+            .collect();
+        offsets.sort();
+        assert_eq!(
+            offsets,
+            vec![
+                (0, Some(zone)),
+                (1, Some(zone + 4096)),
+                (2, Some(zone + 8192))
+            ]
+        );
+    }
+
+    #[test]
+    fn model_sees_arrival_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path(), "generic-hdd", true);
+        let far = d.backing().size() / 2;
+        let now = Instant::now();
+        let first = d.prepare(&req(IoOp::Read, 0, 4096), now);
+        let second = d.prepare(&req(IoOp::Read, far, 4096), now);
+        // One actuator: whatever order the host finishes them in, the
+        // request that arrived first is the one the head serves first.
+        let second = finish(&d, second, &mut [0u8; 4096]);
+        let first = finish(&d, first, &mut [0u8; 4096]);
+        assert_eq!((first.result, second.result), (4096, 4096));
+        assert!(first.complete_at < second.complete_at);
+    }
+
+    #[test]
+    fn counters_add_up_out_of_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path(), "generic-hdd", false);
+        let now = Instant::now();
+        let w1 = d.prepare(&req(IoOp::Write, 0, 8192), now);
+        let r = d.prepare(&req(IoOp::Read, 65536, 4096), now);
+        let w2 = d.prepare(&req(IoOp::Write, 8192, 4096), now);
+        finish(&d, r, &mut [0u8; 4096]);
+        finish(&d, w2, &mut [0u8; 4096]);
+        finish(&d, w1, &mut [0u8; 8192]);
+        let st = d.state();
+        assert_eq!(st.counters.sectors_written, 24);
+        assert_eq!(st.counters.write_commands, 2);
+        assert_eq!(st.counters.sectors_read, 8);
+        assert_eq!(st.counters.read_commands, 1);
+    }
+
+    #[test]
+    fn host_error_after_prepare() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path(), "generic-smr-hm", true);
+        let zone = 2 * d.zones().unwrap().zone_bytes();
+        let now = Instant::now();
+        let p = d.prepare(&req(IoOp::Write, zone, 4096), now);
+        let done = d.complete(p, Err(libc::ENOSPC));
+        assert_eq!(done.result, -libc::ENOSPC);
+        // fails straight away rather than after the modeled write time
+        assert_eq!(done.complete_at, now);
+        assert_eq!(d.state().counters.write_commands, 0);
+        // the drive moved its write pointer, as a real one would have
+        let mut buf = [0u8; 4096];
+        assert_eq!(
+            d.submit(&req(IoOp::Write, zone, 4096), &mut buf).result,
+            -libc::EIO
+        );
+        assert_eq!(
+            d.submit(&req(IoOp::Write, zone + 4096, 4096), &mut buf)
+                .result,
+            4096
+        );
+    }
+
+    /// Long enough for a backing op that nothing holds back to finish.
+    const SETTLE: Duration = Duration::from_millis(50);
+
+    #[test]
+    fn reset_punches_after_writes_accepted_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path(), "generic-smr-hm", false);
+        let zone = 2 * d.zones().unwrap().zone_bytes();
+        let now = Instant::now();
+        let write = d.prepare(&req(IoOp::Write, zone, 8192), now);
+        let reset = d.prepare(&req(IoOp::ZoneReset, zone, 0), now);
+        // The host gets to the reset's punch first.
+        std::thread::scope(|s| {
+            let punched = s.spawn(|| finish(&d, reset, &mut []).result);
+            std::thread::sleep(SETTLE);
+            assert_eq!(finish(&d, write, &mut [0xa5u8; 8192]).result, 8192);
+            assert_eq!(punched.join().unwrap(), 0);
+        });
+        let mut back = [0xffu8; 8192];
+        d.submit(&req(IoOp::Read, zone, 8192), &mut back);
+        assert!(back.iter().all(|&b| b == 0), "the write outlived the reset");
+    }
+
+    #[test]
+    fn writes_accepted_after_a_reset_land_after_its_punch() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path(), "generic-smr-hm", false);
+        let zone = 2 * d.zones().unwrap().zone_bytes();
+        assert_eq!(
+            d.submit(&req(IoOp::Write, zone, 8192), &mut [1u8; 8192])
+                .result,
+            8192
+        );
+        let now = Instant::now();
+        let reset = d.prepare(&req(IoOp::ZoneReset, zone, 0), now);
+        let append = d.prepare(&req(IoOp::ZoneAppend, zone, 4096), now);
+        // The host gets to the append's data first.
+        std::thread::scope(|s| {
+            let appended = s.spawn(|| finish(&d, append, &mut [0xa5u8; 4096]));
+            std::thread::sleep(SETTLE);
+            assert_eq!(finish(&d, reset, &mut []).result, 0);
+            let done = appended.join().unwrap();
+            assert_eq!((done.result, done.append_offset), (4096, Some(zone)));
+        });
+        let mut back = [0u8; 4096];
+        d.submit(&req(IoOp::Read, zone, 4096), &mut back);
+        assert!(
+            back.iter().all(|&b| b == 0xa5),
+            "the reset wiped a write the drive acknowledged"
+        );
+    }
+
+    #[test]
+    fn reset_all_waits_for_every_zone_it_empties() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path(), "generic-smr-hm", false);
+        let zb = d.zones().unwrap().zone_bytes();
+        let now = Instant::now();
+        let w2 = d.prepare(&req(IoOp::Write, 2 * zb, 4096), now);
+        let w3 = d.prepare(&req(IoOp::Write, 3 * zb, 4096), now);
+        let reset = d.prepare(&req(IoOp::ZoneResetAll, 0, 0), now);
+        std::thread::scope(|s| {
+            let punched = s.spawn(|| finish(&d, reset, &mut []).result);
+            std::thread::sleep(SETTLE);
+            assert_eq!(finish(&d, w3, &mut [0xa5u8; 4096]).result, 4096);
+            assert_eq!(finish(&d, w2, &mut [0xa5u8; 4096]).result, 4096);
+            assert_eq!(punched.join().unwrap(), 0);
+        });
+        for zone in [2 * zb, 3 * zb] {
+            let mut back = [0xffu8; 4096];
+            d.submit(&req(IoOp::Read, zone, 4096), &mut back);
+            assert!(back.iter().all(|&b| b == 0), "zone at {zone} kept data");
+        }
+    }
+}
+
+#[cfg(test)]
+mod lateness_tests {
+    //! Lateness: how far requests finish past the time the drive modeled.
+    use super::*;
+    use crate::fault::Fault;
+    use crate::profile::Profile;
+    use std::time::Duration;
+
+    fn drive(dir: &Path) -> Drive {
+        let path = dir.join("d.img");
+        let st = DriveState::new("d", Profile::find("generic-nvme").unwrap());
+        Backing::create(&path, st.size_bytes()).unwrap();
+        st.save(&sidecar_path(&path)).unwrap();
+        Drive::open(&path).unwrap()
+    }
+
+    fn read() -> IoReq {
+        IoReq {
+            op: IoOp::Read,
+            offset: 0,
+            len: 4096,
+            fua: false,
+        }
+    }
+
+    /// A frontend that waits out the modeled delay, then finishes.
+    fn serve(d: &Drive, stall: Duration) {
+        let done = d.submit(&read(), &mut [0u8; 4096]);
+        std::thread::sleep(stall);
+        std::thread::sleep(done.complete_at.saturating_duration_since(Instant::now()));
+        d.record_completion(done.complete_at, Instant::now());
+    }
+
+    #[test]
+    fn injected_latency_is_not_lateness() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path());
+        d.inject(&Fault::Latency {
+            ms: 200,
+            probability: 1.0,
+        })
+        .unwrap();
+        let start = Instant::now();
+        serve(&d, Duration::ZERO);
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        let l = d.lateness();
+        assert_eq!(l.requests, 1);
+        assert!(l.max_us < 50_000, "max {}us", l.max_us);
+    }
+
+    #[test]
+    fn host_stalls_are_lateness() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path());
+        serve(&d, Duration::ZERO);
+        // a host stall well past the ~100us the model allows for a read
+        serve(&d, Duration::from_millis(40));
+        let l = d.lateness();
+        assert_eq!(l.requests, 2);
+        assert!(l.max_us >= 39_000, "max {}us", l.max_us);
+        assert_eq!(l.histogram_us.iter().map(|b| b.count).sum::<u64>(), 2);
+    }
+
+    #[test]
+    fn histogram_buckets_are_log2_microseconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path());
+        let due = Instant::now();
+        for us in [0, 0, 1, 3, 1_000_000] {
+            d.record_completion(due, due + Duration::from_micros(us));
+        }
+        // early completions (a stop cuts the delay short) count as on time
+        d.record_completion(due + Duration::from_secs(1), due);
+        let l = d.lateness();
+        assert_eq!(l.requests, 6);
+        assert_eq!(l.max_us, 1_000_000);
+        let got: Vec<_> = l.histogram_us.iter().map(|b| (b.lt, b.count)).collect();
+        assert_eq!(
+            got,
+            vec![(Some(1), 3), (Some(2), 1), (Some(4), 1), (Some(1 << 20), 1)]
+        );
     }
 }

@@ -2,6 +2,7 @@
 # Inject faults into a running drive and check the host sees them.
 
 . "$(dirname "$0")/lib.sh"
+require_cmd blkdiscard
 
 export FAUXBLK_RUN_DIR=$WORK/run
 start_drive hdd generic-hdd --capacity 100GB
@@ -45,5 +46,25 @@ if dd if="$DEV" of=/dev/null bs=4096 count=1 iflag=direct status=none 2>/dev/nul
 fi
 echo "dead drive fails I/O"
 fb clear hdd die
+
+# read-only: discard and write-zeroes are refused like writes, and the data
+# survives. Only NVMe drives advertise discard; over 6 GB the kernel sends
+# requests of nearly 4 GiB, far past the 1 MiB I/O buffer.
+start_drive nvme generic-nvme --capacity 6GB
+head -c 1M /dev/urandom > "$WORK/ro"
+dd if="$WORK/ro" of="$DEV" bs=1M count=1 oflag=direct status=none
+fb inject nvme read-only
+if blkdiscard "$DEV" 2>/dev/null; then
+    echo "FAIL: blkdiscard succeeded on a read-only drive"; exit 1
+fi
+if blkdiscard -z "$DEV" 2>/dev/null; then
+    echo "FAIL: blkdiscard -z succeeded on a read-only drive"; exit 1
+fi
+dd if="$DEV" of="$WORK/ro-back" bs=1M count=1 iflag=direct status=none
+if ! cmp -s "$WORK/ro" "$WORK/ro-back"; then
+    echo "FAIL: read-only drive lost data to blkdiscard"; exit 1
+fi
+echo "read-only drive refuses blkdiscard and blkdiscard -z"
+fb clear nvme read-only
 
 fb status hdd

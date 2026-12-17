@@ -282,9 +282,20 @@ impl FaultState {
         Verdict::Proceed(extra)
     }
 
-    /// Faults that apply to any request (flushes, zone ops...).
+    /// Faults for requests that leave the data alone (flushes, zone open
+    /// and close).
     pub fn check_other(&mut self) -> Verdict {
         if self.dead {
+            Verdict::Fail(libc::EIO, Duration::ZERO)
+        } else {
+            Verdict::Proceed(Duration::ZERO)
+        }
+    }
+
+    /// Faults for zone resets and finishes: they write no data but change
+    /// what reads return, so a read-only drive refuses them.
+    pub fn check_zone_change(&self) -> Verdict {
+        if self.dead || self.read_only {
             Verdict::Fail(libc::EIO, Duration::ZERO)
         } else {
             Verdict::Proceed(Duration::ZERO)

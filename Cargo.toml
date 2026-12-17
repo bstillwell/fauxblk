@@ -23,10 +23,18 @@ toml = "0.9"
 tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-io-uring = "0.7.17"
-libublk = "0.4"
+libublk = "0.5"
 signal-hook = "0.3"
-smol = "2"
+
+# A panic in a queue's I/O task would otherwise be caught by the runtime and
+# leave that tag's request stuck forever, and could free a buffer the kernel
+# is still reading or writing; die visibly instead. Tests ignore this and
+# still unwind.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
 
 [package.metadata.deb]
 maintainer = "Bryan Stillwell <bryan.stillwell@clyso.com>"
