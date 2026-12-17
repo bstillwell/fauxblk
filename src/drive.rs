@@ -53,6 +53,47 @@ pub struct IoDone {
     pub append_offset: Option<u64>,
 }
 
+/// The backing-file work a request needs. The drive decides it; the
+/// frontend runs it, as blocking calls or as async ops, then hands the
+/// outcome to [`Drive::complete`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackingOp {
+    None,
+    /// Read `len` bytes at `offset` into the start of the request buffer.
+    Read {
+        offset: u64,
+        len: usize,
+    },
+    /// Write the start of the request buffer; `dsync` for FUA writes,
+    /// which must be durable before they complete.
+    Write {
+        offset: u64,
+        len: usize,
+        dsync: bool,
+    },
+    /// Make everything written so far durable.
+    Sync,
+    /// Deallocate these (offset, length) ranges.
+    Punch(Vec<(u64, u64)>),
+}
+
+/// A request the drive has accepted and modeled, waiting on its backing
+/// work. From [`Drive::prepare`], for [`Drive::complete`].
+#[derive(Debug)]
+pub struct Prepared {
+    /// What to do to the backing file.
+    pub op: BackingOp,
+    /// Set when the drive failed the request itself; `op` is then `None`.
+    failed: Option<i32>,
+    /// When the drive finishes it if the backing work succeeds.
+    ok_at: Instant,
+    /// When it fails, here or on the host: hang and fault delays only.
+    err_at: Instant,
+    kind: IoOp,
+    len: u32,
+    append_offset: Option<u64>,
+}
+
 pub struct Drive {
     backing: Backing,
     path: PathBuf,
@@ -225,42 +266,107 @@ impl Drive {
         DriveState::write_json(&self.sidecar, &data)
     }
 
-    /// Service one request. `buf` is the data for writes and receives data
-    /// for reads; it must be at least `req.len` bytes for those ops.
+    /// Service one request with blocking backing-file I/O. `buf` is the
+    /// data for writes and receives data for reads; it must be at least
+    /// `req.len` bytes for those ops.
     pub fn submit(&self, req: &IoReq, buf: &mut [u8]) -> IoDone {
-        let now = Instant::now();
+        let p = self.prepare(req, Instant::now());
+        let host = self.perform(&p, buf);
+        self.complete(p, host)
+    }
+
+    /// Accept a request that arrived at `now`: check faults and the
+    /// request itself, move the zone's write pointer, and run the timing
+    /// model. Call in arrival order; the backing work may then run and
+    /// finish in any order.
+    ///
+    /// The model sees the request here, before its data lands, so a host
+    /// failure afterwards still counts against head position, caches and
+    /// bands, much as a real drive spends the time on a failed command.
+    pub fn prepare(&self, req: &IoReq, now: Instant) -> Prepared {
         let hang = self.hang_until.lock().unwrap().filter(|&t| t > now);
         let verdict = self.check_faults(req);
         let fault_delay = verdict.delay();
         let finish = |t: Instant| hang.map_or(t, |h| t.max(h)) + fault_delay;
+        let mut p = Prepared {
+            op: BackingOp::None,
+            failed: None,
+            ok_at: finish(now),
+            err_at: finish(now),
+            kind: req.op,
+            len: req.len,
+            append_offset: None,
+        };
         if let Verdict::Fail(errno, _) = verdict {
-            return IoDone {
-                result: -errno,
-                complete_at: finish(now),
-                append_offset: None,
-            };
+            p.failed = Some(errno);
+            return p;
         }
-        match self.do_io(req, buf) {
-            Ok(at) => {
+        match self.plan_io(req) {
+            Ok((op, at)) => {
                 // The model only needs to know where the head goes; an
                 // append is just a write once we know its offset.
                 let mut timed = *req;
                 timed.offset = at;
                 if req.op == IoOp::ZoneAppend {
                     timed.op = IoOp::Write;
+                    p.append_offset = Some(at);
                 }
                 let done = self.model.lock().unwrap().submit(&timed, now);
-                IoDone {
-                    result: req.len as i32,
-                    complete_at: finish(done),
-                    append_offset: (req.op == IoOp::ZoneAppend).then_some(at),
-                }
+                p.op = op;
+                p.ok_at = finish(done);
             }
-            Err(e) => IoDone {
+            Err(e) => p.failed = Some(e),
+        }
+        p
+    }
+
+    /// Run a prepared request's backing work with blocking calls on the
+    /// backing file. Returns a positive errno on failure.
+    pub fn perform(&self, p: &Prepared, buf: &mut [u8]) -> Result<(), i32> {
+        match &p.op {
+            BackingOp::None => Ok(()),
+            BackingOp::Read { offset, len } => self.backing.read_at(&mut buf[..*len], *offset),
+            BackingOp::Write { offset, len, dsync } => self
+                .backing
+                .write_at(&buf[..*len], *offset)
+                .and_then(|()| if *dsync { self.backing.sync() } else { Ok(()) }),
+            BackingOp::Sync => self.backing.sync(),
+            BackingOp::Punch(ranges) => ranges
+                .iter()
+                .try_for_each(|&(off, len)| self.backing.punch_hole(off, len)),
+        }
+        .map_err(errno)
+    }
+
+    /// Finish a prepared request once its backing work is done: `host` is
+    /// that work's outcome, a positive errno on failure. Counts it and says
+    /// what to tell the kernel, and when.
+    pub fn complete(&self, p: Prepared, host: Result<(), i32>) -> IoDone {
+        if let Some(e) = p.failed.or(host.err()) {
+            return IoDone {
                 result: -e,
-                complete_at: finish(now),
+                complete_at: p.err_at,
                 append_offset: None,
-            },
+            };
+        }
+        let sectors = p.len as u64 / 512;
+        match p.kind {
+            IoOp::Read => {
+                let mut st = self.state();
+                st.counters.sectors_read += sectors;
+                st.counters.read_commands += 1;
+            }
+            IoOp::Write | IoOp::ZoneAppend => {
+                let mut st = self.state();
+                st.counters.sectors_written += sectors;
+                st.counters.write_commands += 1;
+            }
+            _ => {}
+        }
+        IoDone {
+            result: p.len as i32,
+            complete_at: p.ok_at,
+            append_offset: p.append_offset,
         }
     }
 
@@ -551,10 +657,12 @@ impl Drive {
         Ok(())
     }
 
-    /// Do the data side of a request. Returns the offset it actually
-    /// touched (which differs from the request for zone appends) or a
-    /// positive errno.
-    fn do_io(&self, req: &IoReq, buf: &mut [u8]) -> Result<u64, i32> {
+    /// Check a request against the drive's geometry and zones, and work
+    /// out its backing-file work. Moves write pointers and changes zone
+    /// states as it goes. Returns the work and the offset the request
+    /// really touches (which differs from the request for zone appends),
+    /// or a positive errno.
+    fn plan_io(&self, req: &IoReq) -> Result<(BackingOp, u64), i32> {
         let len = req.len as usize;
         let lbs = self.state().profile.geometry.logical_block_size as u64;
         // A flush has no range; the kernel sends it with sector -1, which
@@ -564,41 +672,45 @@ impl Drive {
         {
             return Err(libc::EINVAL);
         }
-        let mut at = req.offset;
-        match req.op {
+        let in_range = || match req.offset.checked_add(req.len as u64) {
+            Some(end) if end <= self.backing.size() => Ok(()),
+            _ => Err(libc::EIO),
+        };
+        let op = match req.op {
             IoOp::Read => {
-                self.backing
-                    .read_at(&mut buf[..len], req.offset)
-                    .map_err(errno)?;
-                let mut st = self.state();
-                st.counters.sectors_read += req.len as u64 / 512;
-                st.counters.read_commands += 1;
+                in_range()?;
+                BackingOp::Read {
+                    offset: req.offset,
+                    len,
+                }
             }
             IoOp::Write | IoOp::ZoneAppend => {
-                // Hold the zone lock across the write so the pointer and the
-                // data can't get out of step.
+                in_range()?;
+                // The pointer moves now and the data lands later, so
+                // appends queued behind this one get their own offsets.
+                // A zone reset that slips in between leaves this write's
+                // data in the emptied zone, beyond its write pointer; a
+                // host that resets a zone with writes to it in flight
+                // gets what it asked for.
                 let mut zones = self.zones();
-                if let Some(z) = zones.as_mut() {
-                    at = z
+                let at = match zones.as_mut() {
+                    Some(z) => z
                         .write(req.offset, req.len as u64, req.op == IoOp::ZoneAppend)
-                        .map_err(|e| -e)?;
-                } else if req.op == IoOp::ZoneAppend {
-                    return Err(libc::EOPNOTSUPP);
-                }
-                self.backing.write_at(&buf[..len], at).map_err(errno)?;
-                if req.fua {
-                    self.backing.sync().map_err(errno)?;
-                }
-                drop(zones);
-                let mut st = self.state();
-                st.counters.sectors_written += req.len as u64 / 512;
-                st.counters.write_commands += 1;
+                        .map_err(|e| -e)?,
+                    None if req.op == IoOp::ZoneAppend => return Err(libc::EOPNOTSUPP),
+                    None => req.offset,
+                };
+                let op = BackingOp::Write {
+                    offset: at,
+                    len,
+                    dsync: req.fua,
+                };
+                return Ok((op, at));
             }
-            IoOp::Flush => self.backing.sync().map_err(errno)?,
+            IoOp::Flush => BackingOp::Sync,
             IoOp::Discard | IoOp::WriteZeroes => {
-                self.backing
-                    .punch_hole(req.offset, req.len as u64)
-                    .map_err(errno)?;
+                in_range()?;
+                BackingOp::Punch(vec![(req.offset, req.len as u64)])
             }
             IoOp::ZoneOpen
             | IoOp::ZoneClose
@@ -614,12 +726,14 @@ impl Drive {
                     _ => Ok(zones.reset_all()),
                 }
                 .map_err(|e| -e)?;
-                for (off, len) in drop_ranges {
-                    self.backing.punch_hole(off, len).map_err(errno)?;
+                if drop_ranges.is_empty() {
+                    BackingOp::None
+                } else {
+                    BackingOp::Punch(drop_ranges)
                 }
             }
-        }
-        Ok(at)
+        };
+        Ok((op, req.offset))
     }
 }
 
@@ -1044,5 +1158,159 @@ mod selftest_tests {
         let h = d.ata_health();
         assert_eq!(h.selftests[0].failing_lba, Some(5000));
         assert!(h.extended_test_minutes > 600);
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    //! Requests prepared in one order and completed in another, as they are
+    //! once backing-file I/O overlaps.
+    use super::*;
+    use crate::profile::{DriveClass, Profile};
+
+    fn drive(dir: &Path, profile: &str, timing: bool) -> Drive {
+        let path = dir.join("d.img");
+        let mut p = Profile::find(profile).unwrap();
+        if p.class == DriveClass::SmrHm {
+            p.set_capacity("8GB".parse().unwrap()).unwrap();
+            p.apply_override("zoned.conventional_zones=2").unwrap();
+        }
+        let st = DriveState::new("d", p);
+        Backing::create(&path, st.size_bytes()).unwrap();
+        st.save(&sidecar_path(&path)).unwrap();
+        Drive::open_with(
+            &path,
+            &DriveOptions {
+                timing,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn req(op: IoOp, offset: u64, len: u32) -> IoReq {
+        IoReq {
+            op,
+            offset,
+            len,
+            fua: false,
+        }
+    }
+
+    /// Run a prepared request's backing work and finish it.
+    fn finish(d: &Drive, p: Prepared, buf: &mut [u8]) -> IoDone {
+        let host = d.perform(&p, buf);
+        d.complete(p, host)
+    }
+
+    #[test]
+    fn zone_writes_completed_in_reverse() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path(), "generic-smr-hm", false);
+        let zone = 2 * d.zones().unwrap().zone_bytes(); // first sequential zone
+        let now = Instant::now();
+        let first = d.prepare(&req(IoOp::Write, zone, 4096), now);
+        let second = d.prepare(&req(IoOp::Write, zone + 4096, 4096), now);
+        assert_eq!(finish(&d, second, &mut [2u8; 4096]).result, 4096);
+        assert_eq!(finish(&d, first, &mut [1u8; 4096]).result, 4096);
+
+        let mut back = vec![0u8; 8192];
+        assert_eq!(
+            d.submit(&req(IoOp::Read, zone, 8192), &mut back).result,
+            8192
+        );
+        assert!(back[..4096].iter().all(|&b| b == 1));
+        assert!(back[4096..].iter().all(|&b| b == 2));
+        // the write pointer sits after both
+        assert_eq!(
+            d.submit(&req(IoOp::Write, zone + 8192, 4096), &mut [3u8; 4096])
+                .result,
+            4096
+        );
+    }
+
+    #[test]
+    fn concurrent_appends_get_their_own_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path(), "generic-smr-hm", false);
+        let zone = 2 * d.zones().unwrap().zone_bytes();
+        let now = Instant::now();
+        let prepared: Vec<_> = (0..3)
+            .map(|_| d.prepare(&req(IoOp::ZoneAppend, zone, 4096), now))
+            .collect();
+        let mut offsets: Vec<_> = prepared
+            .into_iter()
+            .enumerate()
+            .rev()
+            .map(|(i, p)| (i, finish(&d, p, &mut [i as u8; 4096]).append_offset))
+            .collect();
+        offsets.sort();
+        assert_eq!(
+            offsets,
+            vec![
+                (0, Some(zone)),
+                (1, Some(zone + 4096)),
+                (2, Some(zone + 8192))
+            ]
+        );
+    }
+
+    #[test]
+    fn model_sees_arrival_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path(), "generic-hdd", true);
+        let far = d.backing().size() / 2;
+        let now = Instant::now();
+        let first = d.prepare(&req(IoOp::Read, 0, 4096), now);
+        let second = d.prepare(&req(IoOp::Read, far, 4096), now);
+        // One actuator: whatever order the host finishes them in, the
+        // request that arrived first is the one the head serves first.
+        let second = finish(&d, second, &mut [0u8; 4096]);
+        let first = finish(&d, first, &mut [0u8; 4096]);
+        assert_eq!((first.result, second.result), (4096, 4096));
+        assert!(first.complete_at < second.complete_at);
+    }
+
+    #[test]
+    fn counters_add_up_out_of_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path(), "generic-hdd", false);
+        let now = Instant::now();
+        let w1 = d.prepare(&req(IoOp::Write, 0, 8192), now);
+        let r = d.prepare(&req(IoOp::Read, 65536, 4096), now);
+        let w2 = d.prepare(&req(IoOp::Write, 8192, 4096), now);
+        finish(&d, r, &mut [0u8; 4096]);
+        finish(&d, w2, &mut [0u8; 4096]);
+        finish(&d, w1, &mut [0u8; 8192]);
+        let st = d.state();
+        assert_eq!(st.counters.sectors_written, 24);
+        assert_eq!(st.counters.write_commands, 2);
+        assert_eq!(st.counters.sectors_read, 8);
+        assert_eq!(st.counters.read_commands, 1);
+    }
+
+    #[test]
+    fn host_error_after_prepare() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path(), "generic-smr-hm", true);
+        let zone = 2 * d.zones().unwrap().zone_bytes();
+        let now = Instant::now();
+        let p = d.prepare(&req(IoOp::Write, zone, 4096), now);
+        let done = d.complete(p, Err(libc::ENOSPC));
+        assert_eq!(done.result, -libc::ENOSPC);
+        // fails straight away rather than after the modeled write time
+        assert_eq!(done.complete_at, now);
+        assert_eq!(d.state().counters.write_commands, 0);
+        // the drive moved its write pointer, as a real one would have
+        let mut buf = [0u8; 4096];
+        assert_eq!(
+            d.submit(&req(IoOp::Write, zone, 4096), &mut buf).result,
+            -libc::EIO
+        );
+        assert_eq!(
+            d.submit(&req(IoOp::Write, zone + 4096, 4096), &mut buf)
+                .result,
+            4096
+        );
     }
 }
