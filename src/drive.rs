@@ -170,9 +170,12 @@ impl Drive {
             Box::new(model::Instantaneous)
         };
         model.set_utilization(utilization(&backing));
+        // The zone table is the live copy from here on; save() snapshots
+        // it afresh, so the state needn't carry (and clone) a stale one.
+        let saved_zones = state.zones.take();
         let zones = state.profile.zoned.as_ref().map(|zp| {
             let mut t = ZoneTable::new(zp, state.size_bytes());
-            if let Some(snap) = &state.zones {
+            if let Some(snap) = &saved_zones {
                 t.restore(snap);
             }
             Mutex::new(t)
@@ -261,21 +264,21 @@ impl Drive {
         self.model.lock().unwrap().set_utilization(used);
         self.poll_selftest();
         let snap = self.zones().map(|z| z.snapshot());
-        let data = {
+        let mut copy = {
             let mut last = self.last_tick.lock().unwrap();
             let elapsed = last.elapsed();
             let geom = self.geom();
             let mut st = self.state();
-            if snap.is_some() {
-                st.zones = snap;
-            }
             st.faults.age_over(&geom, elapsed.as_secs());
             st.counters.power_on_secs += elapsed.as_secs();
             // keep the sub-second remainder for next time
             *last = Instant::now() - std::time::Duration::from_nanos(elapsed.subsec_nanos() as u64);
-            st.to_json()?
+            st.clone()
         };
-        DriveState::write_json(&self.sidecar, &data)
+        // Serialize with no lock held that requests take: a big zoned
+        // drive has over 100k zones to write out.
+        copy.zones = snap;
+        DriveState::write_json(&self.sidecar, &copy.to_json()?)
     }
 
     /// Service one request with blocking backing-file I/O. `buf` is the
