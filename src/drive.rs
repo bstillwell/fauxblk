@@ -33,6 +33,13 @@ pub enum IoOp {
     ZoneResetAll,
 }
 
+impl IoOp {
+    /// Whether the request carries data through the I/O buffer.
+    pub fn moves_data(self) -> bool {
+        matches!(self, IoOp::Read | IoOp::Write | IoOp::ZoneAppend)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct IoReq {
     pub op: IoOp,
@@ -364,7 +371,10 @@ impl Drive {
             _ => {}
         }
         IoDone {
-            result: p.len as i32,
+            // Bytes moved, for the ops that move data; those fit in the
+            // I/O buffer. A discard's length can pass i32::MAX, and a
+            // negative result reads as an error.
+            result: if p.kind.moves_data() { p.len as i32 } else { 0 },
             complete_at: p.ok_at,
             append_offset: p.append_offset,
         }
@@ -549,9 +559,17 @@ impl Drive {
         match req.op {
             IoOp::Read => st.faults.check_read(&geom, &health, off, len, poh),
             // For appends this checks the zone start rather than where the
-            // data lands; close enough for fault purposes.
-            IoOp::Write | IoOp::ZoneAppend => st.faults.check_write(&geom, &health, off, len, poh),
-            _ => st.faults.check_other(),
+            // data lands; close enough for fault purposes. Discard and
+            // write-zeroes overwrite the range like a write does, so a
+            // read-only drive refuses them and they reallocate pending
+            // sectors, just as the kernel's fallback writes would.
+            IoOp::Write | IoOp::ZoneAppend | IoOp::Discard | IoOp::WriteZeroes => {
+                st.faults.check_write(&geom, &health, off, len, poh)
+            }
+            IoOp::ZoneReset | IoOp::ZoneResetAll | IoOp::ZoneFinish => {
+                st.faults.check_zone_change()
+            }
+            IoOp::Flush | IoOp::ZoneOpen | IoOp::ZoneClose => st.faults.check_other(),
         }
     }
 
@@ -787,6 +805,23 @@ mod tests {
     }
 
     #[test]
+    fn large_discards_and_write_zeroes_succeed() {
+        // set_params advertises up to 4 GiB per discard or write-zeroes;
+        // the byte count must not leak into the result as an i32.
+        let dir = tempfile::tempdir().unwrap();
+        let d = make_drive(dir.path(), "generic-nvme");
+        for op in [IoOp::Discard, IoOp::WriteZeroes] {
+            let big = IoReq {
+                op,
+                offset: 0,
+                len: u32::MAX >> 9 << 9,
+                fua: false,
+            };
+            assert_eq!(d.submit(&big, &mut []).result, 0, "{op:?}");
+        }
+    }
+
+    #[test]
     fn rejects_misaligned_and_out_of_range() {
         let dir = tempfile::tempdir().unwrap();
         let d = make_drive(dir.path(), "generic-smr-hm"); // 4Kn
@@ -993,6 +1028,29 @@ mod zoned_tests {
             -libc::EOPNOTSUPP
         );
     }
+
+    #[test]
+    fn read_only_drive_refuses_zone_reset_and_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = smr(dir.path());
+        let zb = d.zones().unwrap().zone_bytes();
+        let mut data = vec![0xa5u8; 8192];
+        assert_eq!(
+            d.submit(&req(IoOp::Write, 2 * zb, 8192), &mut data).result,
+            8192
+        );
+        d.inject(&Fault::ReadOnly).unwrap();
+        for op in [IoOp::ZoneReset, IoOp::ZoneFinish, IoOp::ZoneResetAll] {
+            assert_eq!(
+                d.submit(&req(op, 2 * zb, 0), &mut []).result,
+                -libc::EIO,
+                "{op:?}"
+            );
+        }
+        let mut back = vec![0u8; 8192];
+        d.submit(&req(IoOp::Read, 2 * zb, 8192), &mut back);
+        assert_eq!(back, data);
+    }
 }
 
 #[cfg(test)]
@@ -1122,6 +1180,52 @@ mod fault_tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn read_only_drive_refuses_discard_and_write_zeroes() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path());
+        let mut data = vec![0xa5u8; 4096];
+        assert_eq!(
+            d.submit(&req(IoOp::Write, 2048, 4096), &mut data).result,
+            4096
+        );
+        d.inject(&Fault::ReadOnly).unwrap();
+        for op in [IoOp::Discard, IoOp::WriteZeroes] {
+            assert_eq!(
+                d.submit(&req(op, 2048, 4096), &mut []).result,
+                -libc::EIO,
+                "{op:?}"
+            );
+        }
+        let mut back = vec![0u8; 4096];
+        d.submit(&req(IoOp::Read, 2048, 4096), &mut back);
+        assert_eq!(back, data);
+    }
+
+    #[test]
+    fn discard_and_write_zeroes_clear_pending_sectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path());
+        for (op, lba) in [(IoOp::Discard, 2048), (IoOp::WriteZeroes, 4096)] {
+            d.inject(&Fault::Defect {
+                defect: Defect::Pending,
+                lba,
+                count: 1,
+            })
+            .unwrap();
+            assert_eq!(d.submit(&req(op, lba, 8192), &mut []).result, 0, "{op:?}");
+            let mut buf = vec![0u8; 4096];
+            assert_eq!(
+                d.submit(&req(IoOp::Read, lba, 4096), &mut buf).result,
+                4096,
+                "{op:?}"
+            );
+        }
+        let st = d.state();
+        assert_eq!(st.faults.pending(), 0);
+        assert_eq!(st.faults.counters.reallocated, 2);
     }
 }
 

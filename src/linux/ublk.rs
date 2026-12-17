@@ -237,7 +237,9 @@ async fn handle_io(q: &UblkQueue, tag: u16, buf: &mut [u8], drive: &Drive) -> (i
         fua: iod.op_flags & sys::UBLK_IO_F_FUA != 0,
     };
     let len = req.len as usize;
-    if len > buf.len() {
+    // Discards and write-zeroes carry no data and may be as large as
+    // set_params allows, far beyond the buffer.
+    if op.moves_data() && len > buf.len() {
         return (-libc::EINVAL, None);
     }
 
