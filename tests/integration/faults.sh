@@ -2,6 +2,7 @@
 # Inject faults into a running drive and check the host sees them.
 
 . "$(dirname "$0")/lib.sh"
+require_cmd blkdiscard
 
 export FAUXBLK_RUN_DIR=$WORK/run
 start_drive hdd generic-hdd --capacity 100GB

@@ -236,6 +236,9 @@ sudo tests/integration/dmsmr.sh
 sudo tests/integration/faults.sh
 sudo tests/integration/mgmt.sh          # needs smartmontools, nvme-cli
 sudo tests/integration/manage.sh        # list, stop, remove
+sudo tests/integration/data-verify.sh   # checksummed fio on every drive class
+sudo tests/integration/write-zeroes.sh  # blkdiscard -z reads back as zeroes
+sudo tests/integration/stop-hang.sh     # stop doesn't wait out a hang fault
 ```
 
 The integration scripts take a profile name as their first argument.

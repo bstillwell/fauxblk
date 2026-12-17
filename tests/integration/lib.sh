@@ -18,6 +18,18 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# require_cmd CMD...: skip the script (exit 4, as kselftest does) unless
+# every CMD is installed.
+require_cmd() {
+    local c
+    for c in "$@"; do
+        if ! command -v "$c" >/dev/null; then
+            echo "SKIP: $(basename "$0") needs $c" >&2
+            exit 4
+        fi
+    done
+}
+
 # start_drive NAME PROFILE [create args...] -> sets DEV to /dev/ublkbN
 start_drive() {
     local name=$1 profile=$2
