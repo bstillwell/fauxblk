@@ -2,6 +2,7 @@ pub mod backing;
 pub mod control;
 pub mod drive;
 pub mod fault;
+pub mod fence;
 pub mod lateness;
 pub mod model;
 pub mod profile;

@@ -3,7 +3,7 @@
 //! behaviour can be unit tested without a kernel.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -11,6 +11,7 @@ use rand::Rng;
 
 use crate::backing::Backing;
 use crate::fault::{Defect, Fault, Geom, Verdict};
+use crate::fence::{Turn, ZoneFence};
 use crate::lateness::{Lateness, LatenessStats};
 use crate::model::{self, MediaModel};
 use crate::proto::nvme_admin;
@@ -101,6 +102,20 @@ pub struct Prepared {
     kind: IoOp,
     len: u32,
     append_offset: Option<u64>,
+    /// Its place among its zone's writes and resets, held until the
+    /// backing work is done.
+    turn: Option<Turn>,
+}
+
+impl Prepared {
+    /// Wait until the backing work may start: a zone reset's punch runs
+    /// after the writes accepted before it, and before those accepted
+    /// after it. Everything else is ready at once.
+    pub async fn turn(&self) {
+        if let Some(turn) = &self.turn {
+            turn.wait().await;
+        }
+    }
 }
 
 pub struct Drive {
@@ -115,6 +130,8 @@ pub struct Drive {
     save_lock: Mutex<()>,
     model: Mutex<Box<dyn MediaModel>>,
     zones: Option<Mutex<ZoneTable>>,
+    /// Orders each zone's hole punches against its writes.
+    fence: Arc<ZoneFence>,
     /// Faults that don't survive a restart.
     hang_until: Mutex<Option<Instant>>,
     /// How far requests finish past their modeled time. Runtime only.
@@ -189,6 +206,7 @@ impl Drive {
             save_lock: Mutex::new(()),
             model: Mutex::new(model),
             zones,
+            fence: Arc::default(),
             hang_until: Mutex::new(None),
             lateness: Lateness::default(),
             selftest: Mutex::new(None),
@@ -311,13 +329,15 @@ impl Drive {
             kind: req.op,
             len: req.len,
             append_offset: None,
+            turn: None,
         };
         if let Verdict::Fail(errno, _) = verdict {
             p.failed = Some(errno);
             return p;
         }
         match self.plan_io(req) {
-            Ok((op, at)) => {
+            Ok((op, at, turn)) => {
+                p.turn = turn;
                 // The model only needs to know where the head goes; an
                 // append is just a write once we know its offset.
                 let mut timed = *req;
@@ -336,8 +356,12 @@ impl Drive {
     }
 
     /// Run a prepared request's backing work with blocking calls on the
-    /// backing file. Returns a positive errno on failure.
+    /// backing file, once it's the request's turn. Returns a positive errno
+    /// on failure.
     pub fn perform(&self, p: &Prepared, buf: &mut [u8]) -> Result<(), i32> {
+        if let Some(turn) = &p.turn {
+            turn.wait_blocking();
+        }
         match &p.op {
             BackingOp::None => Ok(()),
             BackingOp::Read { offset, len } => self.backing.read_at(&mut buf[..*len], *offset),
@@ -356,7 +380,10 @@ impl Drive {
     /// Finish a prepared request once its backing work is done: `host` is
     /// that work's outcome, a positive errno on failure. Counts it and says
     /// what to tell the kernel, and when.
-    pub fn complete(&self, p: Prepared, host: Result<(), i32>) -> IoDone {
+    pub fn complete(&self, mut p: Prepared, host: Result<(), i32>) -> IoDone {
+        // The backing work is over, so whatever queued behind it in its
+        // zone can go.
+        drop(p.turn.take());
         if let Some(e) = p.failed.or(host.err()) {
             return IoDone {
                 result: -e,
@@ -700,7 +727,7 @@ impl Drive {
     /// states as it goes. Returns the work and the offset the request
     /// really touches (which differs from the request for zone appends),
     /// or a positive errno.
-    fn plan_io(&self, req: &IoReq) -> Result<(BackingOp, u64), i32> {
+    fn plan_io(&self, req: &IoReq) -> Result<(BackingOp, u64, Option<Turn>), i32> {
         let len = req.len as usize;
         let lbs = self.state().profile.geometry.logical_block_size as u64;
         // A flush has no range; the kernel sends it with sector -1, which
@@ -726,21 +753,26 @@ impl Drive {
                 in_range()?;
                 // The pointer moves now and the data lands later, so
                 // appends queued behind this one get their own offsets.
-                // See the zone reset below for how that races a reset.
+                // The write joins its zone's queue under the zone lock,
+                // which keeps it in step with any reset: see below.
                 let mut zones = self.zones();
-                let at = match zones.as_mut() {
-                    Some(z) => z
-                        .write(req.offset, req.len as u64, req.op == IoOp::ZoneAppend)
-                        .map_err(|e| -e)?,
+                let (at, turn) = match zones.as_mut() {
+                    Some(z) => {
+                        let at = z
+                            .write(req.offset, req.len as u64, req.op == IoOp::ZoneAppend)
+                            .map_err(|e| -e)?;
+                        let zone = at / z.zone_bytes();
+                        (at, Some(self.fence.join(vec![zone], false)))
+                    }
                     None if req.op == IoOp::ZoneAppend => return Err(libc::EOPNOTSUPP),
-                    None => req.offset,
+                    None => (req.offset, None),
                 };
                 let op = BackingOp::Write {
                     offset: at,
                     len,
                     dsync: req.fua,
                 };
-                return Ok((op, at));
+                return Ok((op, at, turn));
             }
             IoOp::Flush => BackingOp::Sync,
             IoOp::Discard | IoOp::WriteZeroes => {
@@ -753,22 +785,21 @@ impl Drive {
             | IoOp::ZoneReset
             | IoOp::ZoneResetAll => {
                 // A reset empties the zone now; its data goes when the hole
-                // punch lands, later. Writes racing it to the same zone go
-                // wrong both ways round:
-                // - one already in flight can land after the punch. A real
-                //   drive would fail it on its write pointer check; here it
-                //   succeeds, and its data reads back from beyond the write
-                //   pointer instead of zeroes;
-                // - one issued after the reset can land before the punch,
-                //   which then zeroes data the drive has acknowledged.
-                // The kernel doesn't order resets against writes: blk-zoned
-                // leaves it to the host not to reset a zone with writes to
-                // it in flight. Since 6.19 it moves its own write pointer
-                // back only when the reset completes, so until then a
-                // regular write to the zone start fails its check there;
-                // native zone appends skip that check, as do all writes on
-                // older kernels. A host that waits for its reset sees
-                // neither race, so this is documented rather than handled.
+                // punch lands, later. Left to run in any order, the punch
+                // would go wrong against writes to the same zone both ways
+                // round:
+                // - a write accepted before the reset could land after the
+                //   punch, and read back from beyond the write pointer;
+                // - a write accepted after it could land before the punch,
+                //   which would then zero data the drive has acknowledged.
+                // The kernel doesn't rule either out. blk-zoned leaves it
+                // to the host not to reset a zone with writes in flight,
+                // and while it has, since 6.19, failed regular writes to
+                // the zone start until the reset completes, native zone
+                // appends skip that check.
+                // So the punch takes the zones it empties exclusively, in
+                // the queue the writes join: it waits for the writes
+                // accepted before it, and holds back those accepted after.
                 let mut zones = self.zones().ok_or(libc::EOPNOTSUPP)?;
                 let drop_ranges = match req.op {
                     IoOp::ZoneOpen => zones.open(req.offset).map(|_| vec![]),
@@ -781,11 +812,14 @@ impl Drive {
                 if drop_ranges.is_empty() {
                     BackingOp::None
                 } else {
-                    BackingOp::Punch(drop_ranges)
+                    let zb = zones.zone_bytes();
+                    let emptied = drop_ranges.iter().map(|&(off, _)| off / zb).collect();
+                    let turn = self.fence.join(emptied, true);
+                    return Ok((BackingOp::Punch(drop_ranges), req.offset, Some(turn)));
                 }
             }
         };
-        Ok((op, req.offset))
+        Ok((op, req.offset, None))
     }
 }
 
@@ -1450,6 +1484,81 @@ mod split_tests {
                 .result,
             4096
         );
+    }
+
+    /// Long enough for a backing op that nothing holds back to finish.
+    const SETTLE: Duration = Duration::from_millis(50);
+
+    #[test]
+    fn reset_punches_after_writes_accepted_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path(), "generic-smr-hm", false);
+        let zone = 2 * d.zones().unwrap().zone_bytes();
+        let now = Instant::now();
+        let write = d.prepare(&req(IoOp::Write, zone, 8192), now);
+        let reset = d.prepare(&req(IoOp::ZoneReset, zone, 0), now);
+        // The host gets to the reset's punch first.
+        std::thread::scope(|s| {
+            let punched = s.spawn(|| finish(&d, reset, &mut []).result);
+            std::thread::sleep(SETTLE);
+            assert_eq!(finish(&d, write, &mut [0xa5u8; 8192]).result, 8192);
+            assert_eq!(punched.join().unwrap(), 0);
+        });
+        let mut back = [0xffu8; 8192];
+        d.submit(&req(IoOp::Read, zone, 8192), &mut back);
+        assert!(back.iter().all(|&b| b == 0), "the write outlived the reset");
+    }
+
+    #[test]
+    fn writes_accepted_after_a_reset_land_after_its_punch() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path(), "generic-smr-hm", false);
+        let zone = 2 * d.zones().unwrap().zone_bytes();
+        assert_eq!(
+            d.submit(&req(IoOp::Write, zone, 8192), &mut [1u8; 8192])
+                .result,
+            8192
+        );
+        let now = Instant::now();
+        let reset = d.prepare(&req(IoOp::ZoneReset, zone, 0), now);
+        let append = d.prepare(&req(IoOp::ZoneAppend, zone, 4096), now);
+        // The host gets to the append's data first.
+        std::thread::scope(|s| {
+            let appended = s.spawn(|| finish(&d, append, &mut [0xa5u8; 4096]));
+            std::thread::sleep(SETTLE);
+            assert_eq!(finish(&d, reset, &mut []).result, 0);
+            let done = appended.join().unwrap();
+            assert_eq!((done.result, done.append_offset), (4096, Some(zone)));
+        });
+        let mut back = [0u8; 4096];
+        d.submit(&req(IoOp::Read, zone, 4096), &mut back);
+        assert!(
+            back.iter().all(|&b| b == 0xa5),
+            "the reset wiped a write the drive acknowledged"
+        );
+    }
+
+    #[test]
+    fn reset_all_waits_for_every_zone_it_empties() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = drive(dir.path(), "generic-smr-hm", false);
+        let zb = d.zones().unwrap().zone_bytes();
+        let now = Instant::now();
+        let w2 = d.prepare(&req(IoOp::Write, 2 * zb, 4096), now);
+        let w3 = d.prepare(&req(IoOp::Write, 3 * zb, 4096), now);
+        let reset = d.prepare(&req(IoOp::ZoneResetAll, 0, 0), now);
+        std::thread::scope(|s| {
+            let punched = s.spawn(|| finish(&d, reset, &mut []).result);
+            std::thread::sleep(SETTLE);
+            assert_eq!(finish(&d, w3, &mut [0xa5u8; 4096]).result, 4096);
+            assert_eq!(finish(&d, w2, &mut [0xa5u8; 4096]).result, 4096);
+            assert_eq!(punched.join().unwrap(), 0);
+        });
+        for zone in [2 * zb, 3 * zb] {
+            let mut back = [0xffu8; 4096];
+            d.submit(&req(IoOp::Read, zone, 4096), &mut back);
+            assert!(back.iter().all(|&b| b == 0), "zone at {zone} kept data");
+        }
     }
 }
 

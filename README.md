@@ -224,14 +224,6 @@ timeouts, so latency is real wall-clock latency.
 - The management devices only support 64-bit callers.
 - Write pointers and counters are saved every minute and on clean shutdown.
   A `kill -9` can lose the last minute of zone state.
-- Zone resets don't fence writes to the same zone. A write still in flight
-  when the zone is reset can land afterwards: a real drive would fail it,
-  fauxblk completes it, and its data reads back from beyond the write
-  pointer. A write issued while the reset is still running can be wiped by
-  it. The kernel leaves ordering resets and writes to the host. Since Linux
-  6.19 it fails ordinary writes to the zone start until the reset
-  completes, but zone appends, and all writes on older kernels, get
-  through. A host that waits for its resets sees neither race.
 - Until libublk 0.5.1, each queue thread counts as blocked on I/O while
   idle (iowait, vmstat's `b` column, /proc/pressure/io) and wakes once a
   second.
@@ -243,6 +235,7 @@ cargo test                              # unit tests, any OS
 sudo tests/integration/hdd-timing.sh    # Linux: needs ublk_drv, fio
 sudo tests/integration/nvme-timing.sh
 sudo tests/integration/smr-zones.sh
+sudo tests/integration/zone-reset-race.sh  # resets racing writes to their zone
 sudo tests/integration/dmsmr.sh
 sudo tests/integration/faults.sh
 sudo tests/integration/mgmt.sh          # needs smartmontools, nvme-cli

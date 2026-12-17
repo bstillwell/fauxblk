@@ -287,6 +287,9 @@ async fn handle_io(
     // Copied in before prepare, so a failed copy never moves a write
     // pointer.
     let p = drive.prepare(&req, Instant::now());
+    // A zone reset's punch and the writes around it go in the order the
+    // drive accepted them; everything else goes straight away.
+    p.turn().await;
     let host = run_backing(q, files, &p, buf).await;
     let done = drive.complete(p, host);
     // Copied out inside the emulated delay, so the copy isn't lateness.
