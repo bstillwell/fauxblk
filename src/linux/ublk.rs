@@ -287,7 +287,7 @@ async fn handle_io(
     // Copied in before prepare, so a failed copy never moves a write
     // pointer.
     let p = drive.prepare(&req, Instant::now());
-    let host = run_backing(q, files, drive, &p, buf).await;
+    let host = run_backing(q, files, &p, buf).await;
     let done = drive.complete(p, host);
     // Copied out inside the emulated delay, so the copy isn't lateness.
     if op == IoOp::Read && done.result > 0 && cdev.write_all_at(&buf[..len], pos).is_err() {
@@ -299,17 +299,12 @@ async fn handle_io(
     (done.result, done.append_offset.map(|off| off >> 9))
 }
 
-/// Run a prepared request's backing work. Reads, writes and flushes go
-/// through the queue's io_uring, so a page-cache miss, a throttled write or
-/// a slow fdatasync stalls only this tag; hole punches still block the
-/// queue thread for now. Returns a positive errno on failure.
-async fn run_backing(
-    q: &UblkQueue,
-    files: Files,
-    drive: &Drive,
-    p: &Prepared,
-    buf: &mut [u8],
-) -> Result<(), i32> {
+/// Run a prepared request's backing work through the queue's io_uring, so
+/// a page-cache miss, a throttled write, a slow fdatasync or a big hole
+/// punch stalls only this tag, never the queue thread. Each step waits for
+/// the last, so the tag has at most one op in flight. Returns a positive
+/// errno on failure.
+async fn run_backing(q: &UblkQueue, files: Files, p: &Prepared, buf: &mut [u8]) -> Result<(), i32> {
     let data = q.fixed_fd(files.data);
     match p.op {
         BackingOp::Read { offset, len } => transfer(data, Dir::Read, &mut buf[..len], offset).await,
@@ -319,20 +314,33 @@ async fn run_backing(
             let file = if dsync { q.fixed_fd(files.dsync) } else { data };
             transfer(file, Dir::Write, &mut buf[..len], offset).await
         }
-        BackingOp::Sync => match ops::fsync(data, true) {
-            Ok(op) => errno_of(op.await),
-            Err(e) => {
-                log::warn!("queueing backing fdatasync: {e}");
-                Err(libc::EIO)
+        BackingOp::Sync => queued("fdatasync", ops::fsync(data, true)).await,
+        BackingOp::Punch(ref ranges) => {
+            // Discard and write-zeroes give one range, a zone reset one,
+            // a reset-all one per sequential zone holding data.
+            const PUNCH: i32 = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+            for &(off, len) in ranges {
+                queued("hole punch", ops::fallocate(data, PUNCH, off, len)).await?;
             }
-        },
-        BackingOp::None | BackingOp::Punch(_) => drive.perform(p, buf),
+            Ok(())
+        }
+        BackingOp::None => Ok(()),
     }
 }
 
-/// An io_uring result as `Ok` or a positive errno.
-fn errno_of(res: i32) -> Result<(), i32> {
-    if res < 0 { Err(-res) } else { Ok(()) }
+/// Await a backing op that has no data to move: `Ok` or a positive errno.
+/// One that couldn't be queued on the ring is EIO.
+async fn queued(what: &str, op: Result<ops::RawOp, UblkError>) -> Result<(), i32> {
+    match op {
+        Ok(op) => match op.await {
+            res if res < 0 => Err(-res),
+            _ => Ok(()),
+        },
+        Err(e) => {
+            log::warn!("queueing backing {what}: {e}");
+            Err(libc::EIO)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

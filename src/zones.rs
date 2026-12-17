@@ -298,7 +298,10 @@ impl ZoneTable {
         }
     }
 
-    /// Reset every sequential zone, returning the ranges to drop.
+    /// Reset every sequential zone, returning the ranges to drop: one per
+    /// zone that holds data. As with [`Self::reset`], the caller drops
+    /// them after the zones are already empty; see `Drive::prepare` for
+    /// what that means for writes still in flight.
     pub fn reset_all(&mut self) -> Vec<(u64, u64)> {
         let mut ranges = Vec::new();
         for idx in self.conventional as usize..self.zones.len() {

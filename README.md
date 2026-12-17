@@ -224,6 +224,11 @@ timeouts, so latency is real wall-clock latency.
 - The management devices only support 64-bit callers.
 - Write pointers and counters are saved every minute and on clean shutdown.
   A `kill -9` can lose the last minute of zone state.
+- A write still in flight to a zone when that zone is reset can land after
+  the reset. A real drive would fail it; fauxblk completes it, and its data
+  reads back from beyond the write pointer instead of zeroes. The kernel
+  doesn't issue writes to a zone while it's being reset, so only a host
+  racing its own reset against its own writes sees this.
 
 ## Tests
 
