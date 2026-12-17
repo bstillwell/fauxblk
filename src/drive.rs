@@ -73,7 +73,8 @@ pub enum BackingOp {
         len: usize,
     },
     /// Write the start of the request buffer; `dsync` for FUA writes,
-    /// which must be durable before they complete.
+    /// which must be durable before they complete. Those go through the
+    /// backing file's O_DSYNC handle, which makes only that write durable.
     Write {
         offset: u64,
         len: usize,
@@ -337,10 +338,10 @@ impl Drive {
         match &p.op {
             BackingOp::None => Ok(()),
             BackingOp::Read { offset, len } => self.backing.read_at(&mut buf[..*len], *offset),
-            BackingOp::Write { offset, len, dsync } => self
-                .backing
-                .write_at(&buf[..*len], *offset)
-                .and_then(|()| if *dsync { self.backing.sync() } else { Ok(()) }),
+            BackingOp::Write { offset, len, dsync } if *dsync => {
+                self.backing.write_at_dsync(&buf[..*len], *offset)
+            }
+            BackingOp::Write { offset, len, .. } => self.backing.write_at(&buf[..*len], *offset),
             BackingOp::Sync => self.backing.sync(),
             BackingOp::Punch(ranges) => ranges
                 .iter()

@@ -32,6 +32,8 @@ const SLEEP_SLICE: Duration = Duration::from_millis(250);
 struct Files {
     /// The backing file.
     data: u16,
+    /// The backing file again, opened O_DSYNC, for FUA writes.
+    dsync: u16,
 }
 
 /// How many times a backing op that says "try again" is retried before the
@@ -89,9 +91,13 @@ pub fn run(
     let tgt_drive = drive.clone();
     let tgt_init = move |dev: &mut UblkDev| {
         set_params(dev, &tgt_drive);
-        let data = dev.tgt.add_fd(tgt_drive.backing().file().as_raw_fd())?;
+        // The drive owns both handles and outlives the device, so the fd
+        // numbers stay theirs for as long as the rings use them.
+        let backing = tgt_drive.backing();
+        let data = dev.tgt.add_fd(backing.file().as_raw_fd())?;
+        let dsync = dev.tgt.add_fd(backing.dsync_file().as_raw_fd())?;
         tgt_files
-            .set(Files { data })
+            .set(Files { data, dsync })
             .expect("the target is set up once");
         dev.set_target_json(
             serde_json::json!({ "fauxblk": { "name": name, "class": class.to_string() } }),
@@ -293,10 +299,10 @@ async fn handle_io(
     (done.result, done.append_offset.map(|off| off >> 9))
 }
 
-/// Run a prepared request's backing work. Plain reads and writes go through
-/// the queue's io_uring, so a page-cache miss or a throttled write stalls
-/// only this tag; everything else still blocks the queue thread for now.
-/// Returns a positive errno on failure.
+/// Run a prepared request's backing work. Reads, writes and flushes go
+/// through the queue's io_uring, so a page-cache miss, a throttled write or
+/// a slow fdatasync stalls only this tag; hole punches still block the
+/// queue thread for now. Returns a positive errno on failure.
 async fn run_backing(
     q: &UblkQueue,
     files: Files,
@@ -307,13 +313,26 @@ async fn run_backing(
     let data = q.fixed_fd(files.data);
     match p.op {
         BackingOp::Read { offset, len } => transfer(data, Dir::Read, &mut buf[..len], offset).await,
-        BackingOp::Write {
-            offset,
-            len,
-            dsync: false,
-        } => transfer(data, Dir::Write, &mut buf[..len], offset).await,
-        _ => drive.perform(p, buf),
+        BackingOp::Write { offset, len, dsync } => {
+            // FUA: the O_DSYNC handle makes only this write durable,
+            // where an fdatasync would flush everyone's dirty data.
+            let file = if dsync { q.fixed_fd(files.dsync) } else { data };
+            transfer(file, Dir::Write, &mut buf[..len], offset).await
+        }
+        BackingOp::Sync => match ops::fsync(data, true) {
+            Ok(op) => errno_of(op.await),
+            Err(e) => {
+                log::warn!("queueing backing fdatasync: {e}");
+                Err(libc::EIO)
+            }
+        },
+        BackingOp::None | BackingOp::Punch(_) => drive.perform(p, buf),
     }
+}
+
+/// An io_uring result as `Ok` or a positive errno.
+fn errno_of(res: i32) -> Result<(), i32> {
+    if res < 0 { Err(-res) } else { Ok(()) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

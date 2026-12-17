@@ -2,11 +2,15 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub struct Backing {
     file: File,
+    /// The same file opened O_DSYNC: a write through it is durable once it
+    /// completes, which is what a FUA write asks for, without flushing
+    /// everyone else's dirty data the way an fdatasync would.
+    dsync: File,
     path: PathBuf,
     size: u64,
 }
@@ -23,6 +27,7 @@ impl Backing {
         file.set_len(size)?;
         Ok(Backing {
             file,
+            dsync: open_dsync(path)?,
             path: path.to_path_buf(),
             size,
         })
@@ -43,6 +48,7 @@ impl Backing {
         }
         Ok(Backing {
             file,
+            dsync: open_dsync(path)?,
             path: path.to_path_buf(),
             size,
         })
@@ -60,6 +66,11 @@ impl Backing {
         &self.file
     }
 
+    /// The O_DSYNC handle, for writes that must be durable on completion.
+    pub fn dsync_file(&self) -> &File {
+        &self.dsync
+    }
+
     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         self.check_range(offset, buf.len())?;
         self.file.read_exact_at(buf, offset)
@@ -68,6 +79,12 @@ impl Backing {
     pub fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
         self.check_range(offset, buf.len())?;
         self.file.write_all_at(buf, offset)
+    }
+
+    /// Write and make just this data durable before returning.
+    pub fn write_at_dsync(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        self.check_range(offset, buf.len())?;
+        self.dsync.write_all_at(buf, offset)
     }
 
     pub fn sync(&self) -> io::Result<()> {
@@ -127,6 +144,13 @@ impl Backing {
     }
 }
 
+fn open_dsync(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_DSYNC)
+        .open(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,6 +184,25 @@ mod tests {
         let mut buf = [0u8; 4096];
         assert!(b.read_at(&mut buf, 8192).is_err());
         assert!(b.write_at(&buf, 4097).is_err());
+    }
+
+    #[test]
+    fn durable_writes_go_through_an_o_dsync_handle() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.img");
+        drop(Backing::create(&path, 1 << 20).unwrap());
+        let b = Backing::open(&path, 1 << 20).unwrap();
+        let flags = unsafe { libc::fcntl(b.dsync_file().as_raw_fd(), libc::F_GETFL) };
+        assert_ne!(flags & libc::O_DSYNC, 0, "dsync handle lacks O_DSYNC");
+        let plain = unsafe { libc::fcntl(b.file().as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(plain & libc::O_DSYNC, 0, "main handle has O_DSYNC");
+
+        b.write_at_dsync(&[5u8; 4096], 8192).unwrap();
+        let mut back = [0u8; 4096];
+        b.read_at(&mut back, 8192).unwrap();
+        assert_eq!(back, [5u8; 4096]);
+        assert!(b.write_at_dsync(&[0u8; 4096], (1 << 20) - 2048).is_err());
     }
 
     #[test]
