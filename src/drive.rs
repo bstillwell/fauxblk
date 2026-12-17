@@ -60,6 +60,9 @@ pub struct Drive {
     state: Mutex<DriveState>,
     /// When power-on time was last folded into the counters.
     last_tick: Mutex<Instant>,
+    /// Held for a whole save, so two saves can't land out of order. Nothing
+    /// on the request path takes it.
+    save_lock: Mutex<()>,
     model: Mutex<Box<dyn MediaModel>>,
     zones: Option<Mutex<ZoneTable>>,
     /// Faults that don't survive a restart.
@@ -128,6 +131,7 @@ impl Drive {
             sidecar,
             state: Mutex::new(state),
             last_tick: Mutex::new(Instant::now()),
+            save_lock: Mutex::new(()),
             model: Mutex::new(model),
             zones,
             hang_until: Mutex::new(None),
@@ -194,25 +198,31 @@ impl Drive {
 
     /// Fold elapsed power-on time into the counters and write the sidecar.
     /// Also a convenient moment to tell the model how full the drive is.
+    ///
+    /// Only the in-memory snapshot happens under the drive's locks; the
+    /// write and fsync run with nothing held that the request path takes.
     pub fn save(&self) -> Result<()> {
-        self.model
-            .lock()
-            .unwrap()
-            .set_utilization(utilization(&self.backing));
+        let _saving = self.save_lock.lock().unwrap();
+        // fstat before taking the model lock, not under it
+        let used = utilization(&self.backing);
+        self.model.lock().unwrap().set_utilization(used);
         self.poll_selftest();
         let snap = self.zones().map(|z| z.snapshot());
-        let mut last = self.last_tick.lock().unwrap();
-        let elapsed = last.elapsed();
-        let geom = self.geom();
-        let mut st = self.state();
-        if snap.is_some() {
-            st.zones = snap;
-        }
-        st.faults.age_over(&geom, elapsed.as_secs());
-        st.counters.power_on_secs += elapsed.as_secs();
-        // keep the sub-second remainder for next time
-        *last = Instant::now() - std::time::Duration::from_nanos(elapsed.subsec_nanos() as u64);
-        st.save(&self.sidecar)
+        let data = {
+            let mut last = self.last_tick.lock().unwrap();
+            let elapsed = last.elapsed();
+            let geom = self.geom();
+            let mut st = self.state();
+            if snap.is_some() {
+                st.zones = snap;
+            }
+            st.faults.age_over(&geom, elapsed.as_secs());
+            st.counters.power_on_secs += elapsed.as_secs();
+            // keep the sub-second remainder for next time
+            *last = Instant::now() - std::time::Duration::from_nanos(elapsed.subsec_nanos() as u64);
+            st.to_json()?
+        };
+        DriveState::write_json(&self.sidecar, &data)
     }
 
     /// Service one request. `buf` is the data for writes and receives data
@@ -703,6 +713,53 @@ mod tests {
         d.save().unwrap();
         let back = DriveState::load(&sidecar_path(&dir.path().join("d.img"))).unwrap();
         assert_eq!(back.counters.power_on_secs, 3600);
+    }
+
+    /// Writing and fsyncing the sidecar must not hold a lock the request
+    /// path takes, or every queue of the drive stalls for the whole save.
+    #[cfg(unix)]
+    #[test]
+    fn save_does_not_block_requests() {
+        use std::io::Read;
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let d = make_drive(dir.path(), "generic-hdd");
+        // Park the save in the middle of writing: opening a FIFO for
+        // writing blocks until someone opens it for reading.
+        let tmp = sidecar_path(&dir.path().join("d.img")).with_extension("json.tmp");
+        let c = std::ffi::CString::new(tmp.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+
+        let served = std::thread::scope(|s| {
+            let saver = s.spawn(|| d.save());
+            std::thread::sleep(Duration::from_millis(200));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let drive = &d;
+            let reader = s.spawn(move || {
+                let r = IoReq {
+                    op: IoOp::Read,
+                    offset: 0,
+                    len: 4096,
+                    fua: false,
+                };
+                tx.send(drive.submit(&r, &mut [0u8; 4096]).result).unwrap();
+            });
+            let served = rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            // Let the save finish: drain the FIFO, then be the writer its
+            // reopen-to-fsync waits for. fsync on a FIFO fails, which is fine.
+            let mut sink = Vec::new();
+            std::fs::File::open(&tmp)
+                .unwrap()
+                .read_to_end(&mut sink)
+                .unwrap();
+            drop(std::fs::OpenOptions::new().write(true).open(&tmp).unwrap());
+            let _ = saver.join().unwrap();
+            reader.join().unwrap();
+            served
+        });
+        assert!(served, "a read waited for the sidecar save");
     }
 }
 

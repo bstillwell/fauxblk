@@ -125,8 +125,18 @@ impl DriveState {
 
     /// Write atomically: a crash mid-save leaves the old state intact.
     pub fn save(&self, path: &Path) -> Result<()> {
+        Self::write_json(path, &self.to_json()?)
+    }
+
+    /// The sidecar's contents. No I/O, so it's fine to call under a lock.
+    pub fn to_json(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec_pretty(self)?)
+    }
+
+    /// Atomically replace the sidecar at `path` with `data` from
+    /// [`DriveState::to_json`].
+    pub fn write_json(path: &Path, data: &[u8]) -> Result<()> {
         let tmp = path.with_extension("json.tmp");
-        let data = serde_json::to_vec_pretty(self)?;
         std::fs::write(&tmp, data).with_context(|| format!("writing {}", tmp.display()))?;
         let f = std::fs::File::open(&tmp)?;
         f.sync_all()?;
