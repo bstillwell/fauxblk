@@ -726,10 +726,7 @@ impl Drive {
                 in_range()?;
                 // The pointer moves now and the data lands later, so
                 // appends queued behind this one get their own offsets.
-                // A zone reset that slips in between leaves this write's
-                // data in the emptied zone, beyond its write pointer; a
-                // host that resets a zone with writes to it in flight
-                // gets what it asked for.
+                // See the zone reset below for how that races a reset.
                 let mut zones = self.zones();
                 let at = match zones.as_mut() {
                     Some(z) => z
@@ -755,14 +752,23 @@ impl Drive {
             | IoOp::ZoneFinish
             | IoOp::ZoneReset
             | IoOp::ZoneResetAll => {
-                // A reset empties the zone now and its data goes when the
-                // hole punch lands, later. A write already in flight to the
-                // zone can land after that punch: a real drive would fail
-                // it on its write pointer check, here it succeeds and its
-                // data reads back from beyond the write pointer instead of
-                // zeroes. Hosts don't race resets with writes to the same
-                // zone (the kernel holds new ones until the reset is done),
-                // so this is documented rather than handled.
+                // A reset empties the zone now; its data goes when the hole
+                // punch lands, later. Writes racing it to the same zone go
+                // wrong both ways round:
+                // - one already in flight can land after the punch. A real
+                //   drive would fail it on its write pointer check; here it
+                //   succeeds, and its data reads back from beyond the write
+                //   pointer instead of zeroes;
+                // - one issued after the reset can land before the punch,
+                //   which then zeroes data the drive has acknowledged.
+                // The kernel doesn't order resets against writes: blk-zoned
+                // leaves it to the host not to reset a zone with writes to
+                // it in flight. Since 6.19 it moves its own write pointer
+                // back only when the reset completes, so until then a
+                // regular write to the zone start fails its check there;
+                // native zone appends skip that check, as do all writes on
+                // older kernels. A host that waits for its reset sees
+                // neither race, so this is documented rather than handled.
                 let mut zones = self.zones().ok_or(libc::EOPNOTSUPP)?;
                 let drop_ranges = match req.op {
                     IoOp::ZoneOpen => zones.open(req.offset).map(|_| vec![]),

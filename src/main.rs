@@ -538,7 +538,7 @@ fn print_lateness(l: &serde_json::Value) {
         .flatten()
         .map(|b| match b["lt"].as_u64() {
             Some(lt) => format!("<{} {}", us(lt), b["count"]),
-            None => format!(">={} {}", us(1 << 31), b["count"]),
+            None => format!(">={} {}", us(fauxblk::lateness::TOP_BUCKET_US), b["count"]),
         })
         .collect();
     if !buckets.is_empty() {

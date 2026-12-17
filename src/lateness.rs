@@ -12,8 +12,11 @@ use std::time::Instant;
 use serde::Serialize;
 
 /// Bucket 0 counts lateness under 1us, bucket k counts [2^(k-1), 2^k) us,
-/// and the last one everything from 2^31 us (about 36 minutes) up.
+/// and the last one everything from [`TOP_BUCKET_US`] up.
 const BUCKETS: usize = 33;
+
+/// Where the open-ended top bucket starts: 2^31 us, about 36 minutes.
+pub const TOP_BUCKET_US: u64 = 1 << (BUCKETS - 2);
 
 /// Lock-free counters, so recording a completion never waits on a status
 /// query.

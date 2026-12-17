@@ -283,7 +283,8 @@ impl ZoneTable {
         }
     }
 
-    /// Reset one zone. Returns the byte range whose data should be dropped.
+    /// Reset one zone. Returns the byte range whose data should be dropped,
+    /// which the caller does after the zone is already empty.
     pub fn reset(&mut self, offset: u64) -> Result<Option<(u64, u64)>, i32> {
         let idx = self.seq_zone(offset)?;
         let z = &mut self.zones[idx];
@@ -300,8 +301,8 @@ impl ZoneTable {
 
     /// Reset every sequential zone, returning the ranges to drop: one per
     /// zone that holds data. As with [`Self::reset`], the caller drops
-    /// them after the zones are already empty; see `Drive::prepare` for
-    /// what that means for writes still in flight.
+    /// them after the zones are already empty; the zone reset handling in
+    /// `drive.rs` explains what that means for writes racing it.
     pub fn reset_all(&mut self) -> Vec<(u64, u64)> {
         let mut ranges = Vec::new();
         for idx in self.conventional as usize..self.zones.len() {
